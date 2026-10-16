@@ -122,6 +122,22 @@ def _mount_state_file() -> Path:
     return _data_dir() / "mounts.json"
 
 
+#: Serializes read-modify-write of ``mounts.json`` and the GTK bookmarks file.
+#: The startup remount mounts drives in parallel and the Files tab records
+#: mounts on the GTK thread; unsynchronized, two writers each read the old
+#: file and the second write silently drops the first one's entry.
+_files_lock = threading.RLock()
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` in one rename, so a reader (GTK watches the bookmarks
+    file) never sees a half-written file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def _record_key(account_id: str, drive_name: str) -> tuple[str, str]:
     return (account_id, drive_name)
 
@@ -140,19 +156,12 @@ def load_mount_records() -> list[dict]:
 
 
 def _save_mount_records(records: list[dict]) -> None:
-    path = _mount_state_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(records, indent=2) + "\n")
+    _write_atomic(_mount_state_file(), json.dumps(records, indent=2) + "\n")
 
 
 def record_mount(account_id: str, drive, mountpoint: str | None = None) -> None:
     """Remember a mounted drive so it remounts on the next startup."""
-    records = [
-        r for r in load_mount_records()
-        if _record_key(r.get("account_id", ""), r.get("drive_name", ""))
-        != _record_key(account_id, getattr(drive, "name", ""))
-    ]
-    records.append({
+    _remember({
         "account_id": account_id,
         "drive_name": getattr(drive, "name", ""),
         "drive_id": getattr(drive, "id", "") or "",
@@ -164,17 +173,16 @@ def record_mount(account_id: str, drive, mountpoint: str | None = None) -> None:
         # guess account_id and never matched).
         "base": str(Path(mountpoint).parent) if mountpoint else "",
     })
-    _save_mount_records(records)
 
 
 def forget_mount(account_id: str, drive_name: str) -> None:
     """Drop a drive from the remembered set (on explicit Unmount)."""
-    records = [
-        r for r in load_mount_records()
-        if _record_key(r.get("account_id", ""), r.get("drive_name", ""))
-        != _record_key(account_id, drive_name)
-    ]
-    _save_mount_records(records)
+    key = _record_key(account_id, drive_name)
+    with _files_lock:
+        _save_mount_records([
+            r for r in load_mount_records()
+            if _record_key(r.get("account_id", ""), r.get("drive_name", "")) != key
+        ])
 
 
 def _account_label(account) -> str:
@@ -298,6 +306,9 @@ class Backend:
 
 
 RCLONE = Backend("rclone", "rclone")
+
+#: Cached ``systemd-run --scope`` prefix (see ``MountManager._detached_prefix``).
+_SCOPE_PREFIX: list[str] | None = None
 ONEDRIVER = Backend("onedriver", "onedriver")
 
 
@@ -348,7 +359,7 @@ class MountManager:
         (used for per-account mount locations); falls back to ``mount_root()``."""
         return (base or mount_root()) / self._safe_name(name)
 
-    def _await_mount(self, mountpoint: Path, timeout: float = 10.0) -> bool:
+    def _await_mount(self, mountpoint: Path, timeout: float = 30.0) -> bool:
         """Poll the mount table until ``mountpoint`` appears (the FUSE daemon
         comes up shortly after `--daemon` forks). Returns True once mounted, or
         False if it never shows within ``timeout``. Runs on a worker thread
@@ -389,14 +400,47 @@ class MountManager:
         if not _in_flatpak():
             return RCLONE.path()
         host_bin = _data_dir() / "bin" / "rclone"   # real host path (shared)
-        if not host_bin.exists():
-            bundled = RCLONE.path() or "/app/bin/rclone"
-            if not os.path.exists(bundled):
-                return None
-            host_bin.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bundled, host_bin)
-            host_bin.chmod(0o755)
-        return str(host_bin)
+        bundled = RCLONE.path() or "/app/bin/rclone"
+        if os.path.exists(bundled):
+            try:
+                stale = (not host_bin.exists()
+                         or host_bin.stat().st_size != os.path.getsize(bundled))
+                if stale:
+                    # Copy-then-rename: a running mount daemon executes the old
+                    # binary, and writing over it in place fails (ETXTBSY).
+                    # An app update that ships a new rclone refreshes it here.
+                    host_bin.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = host_bin.with_name(".rclone.tmp")
+                    shutil.copy2(bundled, tmp)
+                    tmp.chmod(0o755)
+                    os.replace(tmp, host_bin)
+            except OSError:
+                pass
+        return str(host_bin) if host_bin.exists() else None
+
+    def _detached_prefix(self) -> list[str]:
+        """Argv prefix that starts a mount daemon in its OWN systemd scope.
+
+        GNOME starts Cloudy by D-Bus activation, so it runs as a transient
+        ``dbus-:1.x-io.github.sha5b.Cloudy@0.service`` with
+        ``KillMode=control-group``: when Cloudy quits, systemd kills every
+        process in that cgroup — including ``rclone mount --daemon``, since
+        forking/setsid never leaves a cgroup. Every drive died with the app
+        and had to be remounted on the next launch. A separate scope keeps
+        the mount alive until the user unmounts it (or logs out). Empty when
+        no systemd user manager is reachable; the daemon then runs as before.
+        """
+        global _SCOPE_PREFIX
+        if _SCOPE_PREFIX is None:
+            argv = [*_host_prefix(), "systemd-run", "--user", "--scope",
+                    "--quiet", "--collect"]
+            try:
+                ok = subprocess.run([*argv, "true"], capture_output=True,
+                                    timeout=10).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            _SCOPE_PREFIX = argv if ok else []
+        return list(_SCOPE_PREFIX)
 
     def _rclone_argv(self, *args: str) -> list[str]:
         """Full argv to run rclone, host-prefixed in Flatpak. Caller must have
@@ -477,8 +521,11 @@ class MountManager:
         #                            otherwise read back empty/garbled).
         #   --poll-interval 15s    : OneDrive/Drive change-polling — edits on the
         #                            server show locally within ~15s.
-        #   --dir-cache-time 5m    : snappy listings; polling invalidates on change.
-        #   --vfs-cache-max-age 72h: keep opened files cached (instant re-open).
+        #   --dir-cache-time 24h   : keep listings in memory; browsing a folder
+        #                            twice never hits the network. Safe because
+        #                            --poll-interval invalidates changed dirs.
+        #   --vfs-cache-max-age 168h: keep opened files cached for a week
+        #                            (instant re-open; capped by max-size).
         #   --vfs-cache-max-size   : hard ceiling on that cache. Without it the
         #                            cache grows until the disk is full, and a
         #                            full home partition stalls the whole
@@ -498,9 +545,9 @@ class MountManager:
             "mount", f"{remote}:", str(mountpoint),
             "--vfs-cache-mode", cache_mode(),
             "--vfs-cache-max-size", cache_max_size(),
-            "--dir-cache-time", "5m",
+            "--dir-cache-time", "24h",
             "--poll-interval", "15s",
-            "--vfs-cache-max-age", "72h",
+            "--vfs-cache-max-age", "168h",
             "--vfs-write-back", "5s",
             "--vfs-read-chunk-size", "16M",
             "--vfs-read-chunk-size-limit", "512M",
@@ -654,7 +701,6 @@ class MountManager:
                 "(see docs/BUILDING.md)."
             )
         mountpoint = self.mountpoint_for(name, base)
-        mountpoint.mkdir(parents=True, exist_ok=True)
 
         # A stale mount (in the mount table but its daemon is dead) must be
         # cleared first: "is it mounted?" alone would treat it as already-mounted
@@ -666,6 +712,10 @@ class MountManager:
         state.refresh_blocking()
 
         if not state.is_mounted(mountpoint):
+            # Only now touch the path: on a stale endpoint (cleared just above)
+            # mkdir's existence check would fail with "transport endpoint is
+            # not connected" and abort the remount.
+            mountpoint.mkdir(parents=True, exist_ok=True)
             if backend is RCLONE:
                 # `rclone mount --daemon` forks and the parent exits 0 *before*
                 # the FUSE mount is actually up, so a 0 return tells us nothing;
@@ -677,9 +727,15 @@ class MountManager:
                 # (hung mount worker). Errors go to the per-mount --log-file
                 # instead; DEVNULL lets the parent return the instant it forks.
                 log_file = self.log_file_for(mountpoint)
+                argv = self.rclone_mount_argv(remote, mountpoint, onedrive=onedrive)
+                prefix = self._detached_prefix()
+                if prefix:
+                    # Insert inside the host prefix: flatpak-spawn --host
+                    # systemd-run … rclone mount …
+                    host = _host_prefix()
+                    argv = [*prefix, *argv[len(host):]]
                 proc = subprocess.run(
-                    self.rclone_mount_argv(remote, mountpoint, onedrive=onedrive),
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if proc.returncode != 0:
                     raise RuntimeError(
                         "rclone mount failed (exit %d); see %s"
@@ -692,7 +748,8 @@ class MountManager:
                 # would block this worker thread forever and the mount would
                 # appear to hang. Detach it and poll the mount table instead.
                 subprocess.Popen(
-                    [ONEDRIVER.path() or ONEDRIVER.binary, str(mountpoint)],
+                    [*self._detached_prefix(),
+                     ONEDRIVER.path() or ONEDRIVER.binary, str(mountpoint)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     start_new_session=True)
                 if not self._await_mount(mountpoint):
@@ -752,6 +809,10 @@ class MountManager:
 
     def unmount(self, mountpoint: Path) -> None:
         state = _mount_state()
+        # Re-read first: the snapshot can be minutes old in Flatpak (no host
+        # mount events), and skipping fusermount on a live mount would drop
+        # its bookmark and record while the daemon keeps running.
+        state.refresh_table_blocking()
         if state.is_mounted(mountpoint):
             # fusermount works for both rclone and onedriver FUSE mounts; run it
             # on the host in Flatpak (the mount lives in the host namespace).
@@ -783,22 +844,25 @@ class MountManager:
 
     def add_bookmark(self, mountpoint: Path, label: str) -> None:
         path = _bookmarks_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
         line = self._bookmark_line(mountpoint, label)
-        existing = path.read_text().splitlines() if path.exists() else []
         uri = line.split(" ", 1)[0]
-        if any(l.split(" ", 1)[0] == uri for l in existing):
-            return
-        existing.append(line)
-        path.write_text("\n".join(existing) + "\n")
+        with _files_lock:
+            existing = path.read_text().splitlines() if path.exists() else []
+            if any(l.split(" ", 1)[0] == uri for l in existing):
+                return
+            existing.append(line)
+            _write_atomic(path, "\n".join(existing) + "\n")
 
     def remove_bookmark(self, mountpoint: Path) -> None:
         path = _bookmarks_file()
-        if not path.exists():
-            return
         uri = "file://" + quote(str(mountpoint))
-        kept = [l for l in path.read_text().splitlines() if l.split(" ", 1)[0] != uri]
-        path.write_text("\n".join(kept) + ("\n" if kept else ""))
+        with _files_lock:
+            if not path.exists():
+                return
+            lines = path.read_text().splitlines()
+            kept = [l for l in lines if l.split(" ", 1)[0] != uri]
+            if len(kept) != len(lines):
+                _write_atomic(path, "\n".join(kept) + ("\n" if kept else ""))
 
     def bookmark_paths(self) -> list[Path]:
         """Local filesystem paths of every GTK bookmark (``file://`` only).
@@ -940,10 +1004,12 @@ def _reconstruct_record(account, folder: str, dump: dict) -> dict | None:
 def _remember(rec: dict) -> None:
     """Add or replace a mount record (dedup by ``account_id`` + ``drive_name``)."""
     key = _record_key(rec["account_id"], rec["drive_name"])
-    records = [r for r in load_mount_records()
-               if _record_key(r.get("account_id", ""), r.get("drive_name", "")) != key]
-    records.append(rec)
-    _save_mount_records(records)
+    with _files_lock:
+        records = [r for r in load_mount_records()
+                   if _record_key(r.get("account_id", ""),
+                                  r.get("drive_name", "")) != key]
+        records.append(rec)
+        _save_mount_records(records)
 
 
 def reconcile_mounts(registry, log=lambda _m: None) -> dict:

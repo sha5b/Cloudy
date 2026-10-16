@@ -42,7 +42,9 @@ _eds_lock = threading.RLock()
 # source parent, etc.) so stale/wrong events are wiped and rebuilt instead of
 # left behind. v3: fall back to the local zone (not UTC) for unresolvable
 # Windows zone names, fixing events written with a local-offset shift.
-_EDS_INDEX_VERSION = 3
+# v4: the source's parent is EDS's builtin "local-stub" ("On This Computer");
+# the old "local" parent named no existing source.
+_EDS_INDEX_VERSION = 4
 
 
 def _log(msg: str) -> None:
@@ -67,6 +69,17 @@ def _load_uid_index() -> dict:
     except (OSError, ValueError):
         pass
     return {"_version": _EDS_INDEX_VERSION}
+
+
+def _stored_index_version():
+    """The ``_version`` recorded in the on-disk index, or ``None`` when there
+    is no (readable) index yet. Unlike ``_load_uid_index`` this does not
+    substitute the current version, so a format bump is detectable."""
+    try:
+        data = json.loads(_uid_index_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data.get("_version") if isinstance(data, dict) else None
 
 
 def _save_uid_index(index: dict) -> None:
@@ -102,13 +115,7 @@ def _reset_eds_calendar(app) -> bool:
                     registry.remove_source_sync(source, None)
                 except Exception as exc:  # noqa: BLE001
                     _log(f"could not remove old source: {exc}")
-        source = EDataServer.Source.new(None, None)
-        # "local" is the canonical parent for on-disk Evolution calendars.
-        source.set_parent("local")
-        source.set_display_name(_CAL_NAME)
-        backend = source.get_extension(ext)
-        backend.set_backend_name("local")
-        registry.commit_source_sync(source, None)
+        _new_source(EDataServer, registry)
         # Drop the cached client so the next publish reconnects to the new source.
         app._eds_client = None
         app._eds_disabled = False
@@ -121,9 +128,13 @@ def _reset_eds_calendar(app) -> bool:
 
 
 def _ensure_fresh_calendar(app) -> bool:
-    """Reset the calendar once when the stored index version is stale."""
-    index = _load_uid_index()
-    if index.get("_version") == _EDS_INDEX_VERSION:
+    """Reset the calendar once when the stored index version is stale.
+
+    (``_load_uid_index`` always reports the current version, so checking its
+    result here could never trigger a reset — the raw stored version is read.)
+    No index yet = nothing published by an older format; nothing to reset."""
+    version = _stored_index_version()
+    if version is None or version == _EDS_INDEX_VERSION:
         return True
     return _reset_eds_calendar(app)
 
@@ -261,6 +272,8 @@ def _vevent(uid: str, ev: dict) -> str | None:
     lines = [
         "BEGIN:VEVENT",
         f"UID:{uid}",
+        # DTSTAMP is REQUIRED in a VEVENT (RFC 5545 §3.6.1).
+        f"DTSTAMP:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
         f"SUMMARY:{_esc(summary)}",
         dt_lines,
     ]
@@ -399,8 +412,6 @@ def remove_account_events(app, account_id: str) -> None:
 
 def remove_account_events_async(app, account_id: str) -> None:
     """Off-thread variant of ``remove_account_events`` (EDS calls can block)."""
-    import threading
-
     def work():
         try:
             remove_account_events(app, account_id)
@@ -440,8 +451,6 @@ def clear_all_events(app) -> None:
 
 def clear_all_events_async(app) -> None:
     """Off-thread variant of ``clear_all_events`` (EDS calls can block)."""
-    import threading
-
     def work():
         try:
             clear_all_events(app)
@@ -483,8 +492,6 @@ def publish_all_cached_events(app) -> None:
 
 def publish_all_cached_events_async(app) -> None:
     """Off-thread variant of ``publish_all_cached_events`` (EDS calls block)."""
-    import threading
-
     def work():
         try:
             publish_all_cached_events(app)
@@ -510,8 +517,6 @@ def publish_account_current_month_async(app, account) -> None:
     when the Calendar view is not visible. Throttled to avoid polling the API
     too aggressively.
     """
-    import threading
-
     if getattr(app, "_eds_disabled", False):
         return
     try:
@@ -584,13 +589,19 @@ def _find_or_create_source(EDataServer, registry):
     for source in registry.list_sources(ext):
         if source.get_display_name() == _CAL_NAME:
             return source
+    return _new_source(EDataServer, registry)
+
+
+def _new_source(EDataServer, registry):
+    """Create + commit the "Cloudy" local calendar source.
+
+    The parent must be an existing source UID: "local-stub" is EDS's builtin
+    "On This Computer" collection (the stock "Personal" calendar's parent).
+    """
     source = EDataServer.Source.new(None, None)
-    # "local" is the canonical parent for on-disk Evolution calendars.
-    # "local-stub" works in some versions but is not reliably shown by GNOME
-    # Calendar / Shell, so prefer the documented parent UID.
-    source.set_parent("local")
+    source.set_parent("local-stub")
     source.set_display_name(_CAL_NAME)
-    backend = source.get_extension(ext)
+    backend = source.get_extension(EDataServer.SOURCE_EXTENSION_CALENDAR)
     backend.set_backend_name("local")
     registry.commit_source_sync(source, None)
     return source

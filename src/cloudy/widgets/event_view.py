@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Shahab Nedaei
 """Reading-pane content for a single calendar event (Outlook-style detail).
 
-Shows the time, location, organizer and attendees, a Join/Open action bar and
-RSVP buttons for meeting invites, then the event description rendered as HTML.
+Shows the time (and the event's own time zone when it differs), the repeat
+pattern, location, organizer, show-as / private / reminder / calendar,
+categories, a Join/Open action bar, a cancelled-meeting banner, RSVP (with an
+optional message, "don't send", series scope and — Microsoft — "propose a
+new time"), attachments, the attendee response tracker and the description
+rendered as HTML.
 """
 
 from __future__ import annotations
@@ -13,6 +17,12 @@ from gettext import gettext as _
 
 from gi.repository import Adw, Gio, Gtk, Pango
 
+from .event_time import (
+    describe_recurrence,
+    local_tz_key,
+    reminder_label,
+    show_as_label,
+)
 from .format import esc, sender_name
 
 _RSVP = (
@@ -25,7 +35,7 @@ _RSVP = (
 # (none/organizer/tentativelyAccepted/accepted/declined/notResponded) and Google
 # (needsAction/declined/tentative/accepted) vocabularies via _norm_response.
 _RESP_META = {
-    "accepted": ("emblem-ok-symbolic", _("Accepted"), "success"),
+    "accepted": ("object-select-symbolic", _("Accepted"), "success"),
     "tentative": ("dialog-question-symbolic", _("Tentative"), "warning"),
     "declined": ("window-close-symbolic", _("Declined"), "error"),
     "none": ("mail-unread-symbolic", _("No reply"), "dim-label"),
@@ -62,32 +72,69 @@ def _open_uri(uri: str) -> None:
         pass
 
 
-def build_event_content(event: dict, *, on_rsvp=None) -> Gtk.Widget:
-    """Build the detail widget. ``on_rsvp(action)`` is called for RSVP clicks."""
+def build_event_content(event: dict, *, on_rsvp=None, on_attachment=None,
+                        on_remove=None) -> Gtk.Widget:
+    """Build the detail widget.
+
+    ``on_rsvp(action, **opts)`` answers the invite (``opts``: ``comment``,
+    ``send``, ``series``, ``proposed`` = ``(start_dt, end_dt)`` naive local);
+    ``on_attachment(att)`` opens an attachment; ``on_remove()`` removes a
+    cancelled meeting from the calendar."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 
     header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                      margin_top=16, margin_bottom=10, margin_start=20, margin_end=20)
     box.append(header)
 
+    cancelled = bool(event.get("cancelled"))
+    if cancelled:
+        banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label(label=_("This meeting was canceled by the organizer."),
+                        xalign=0, wrap=True, hexpand=True)
+        lbl.add_css_class("error")
+        lbl.add_css_class("heading")
+        banner.append(lbl)
+        if on_remove is not None:
+            remove = Gtk.Button(label=_("Remove from calendar"),
+                                valign=Gtk.Align.CENTER)
+            remove.add_css_class("destructive-action")
+            remove.connect("clicked", lambda *_a: on_remove())
+            banner.append(remove)
+        header.append(banner)
+
     subject = Gtk.Label(label=event.get("subject") or _("(no title)"), xalign=0, wrap=True)
     subject.add_css_class("title-2")
+    if cancelled:
+        subject.add_css_class("cloudy-strikethrough")
     header.append(subject)
 
     when = _format_when(event.get("start", ""), event.get("end", ""), event.get("all_day"))
+    tz = event.get("time_zone") or ""
+    if when and tz and not event.get("all_day") and _foreign_zone(tz):
+        when = _("%(when)s (your time) · organized in %(tz)s") % {"when": when, "tz": tz}
     if when:
         header.append(_meta_row("x-office-calendar-symbolic", when))
+    repeat = describe_recurrence(event.get("recurrence"))
+    if not repeat and event.get("recurring"):
+        repeat = _("Part of a recurring series")
+    if repeat:
+        header.append(_meta_row("view-refresh-symbolic", repeat))
     if event.get("location"):
         header.append(_meta_row("mark-location-symbolic", event["location"]))
     if event.get("organizer"):
         header.append(_meta_row("contact-new-symbolic",
                                 _("Organizer: %s") % sender_name(event["organizer"])))
+    facts = _facts_line(event)
+    if facts:
+        header.append(_meta_row("dialog-information-symbolic", facts))
+    if event.get("categories"):
+        header.append(_categories_row(event["categories"]))
     attendees = event.get("attendees") or []
 
     # Action bar: Join / Open in calendar / RSVP.
     actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=6,
                       hexpand=True)
-    if event.get("online_url"):
+    if event.get("online_url") and not cancelled:
         join = Gtk.Button(label=_("Join meeting"))
         join.add_css_class("suggested-action")
         join.connect("clicked", lambda *_a: _open_uri(event["online_url"]))
@@ -99,8 +146,18 @@ def build_event_content(event: dict, *, on_rsvp=None) -> Gtk.Widget:
     if actions.get_first_child() is not None:
         header.append(actions)
 
-    if event.get("can_respond") and on_rsvp is not None:
-        header.append(build_rsvp_bar(event.get("response"), on_rsvp))
+    if event.get("can_respond") and on_rsvp is not None and not cancelled:
+        header.append(build_rsvp_bar(
+            event.get("response"), on_rsvp, rich=True,
+            can_propose=bool(event.get("can_propose"))
+            and event.get("provider") == "microsoft",
+            series=bool(event.get("series_id"))
+            and not event.get("series_master"),
+            start=event.get("start", ""), end=event.get("end", ""),
+            all_day=bool(event.get("all_day"))))
+
+    if event.get("attachments"):
+        header.append(_attachments_section(event["attachments"], on_attachment))
 
     if attendees:
         header.append(_responses_section(attendees))
@@ -120,14 +177,78 @@ def build_event_content(event: dict, *, on_rsvp=None) -> Gtk.Widget:
     return box
 
 
+def _foreign_zone(tz: str) -> bool:
+    """True when the event's own zone is a real, different IANA zone (Graph
+    may report Windows names / "tzone://Microsoft/Custom" — not shown)."""
+    if "/" not in tz or tz.startswith("tzone:"):
+        return False
+    return tz != (local_tz_key() or "")
+
+
+def _facts_line(event: dict) -> str:
+    """'Busy · Private · Reminder: 15 minutes before · Work calendar'."""
+    parts = []
+    if event.get("show_as"):
+        parts.append(show_as_label(event["show_as"]))
+    if event.get("private"):
+        parts.append(_("Private"))
+    reminder = event.get("reminder")
+    if reminder is not None:
+        parts.append(_("Reminder: %s") % reminder_label(reminder).lower()
+                     if reminder >= 0 else _("No reminder"))
+    if event.get("calendar"):
+        parts.append(event["calendar"])
+    return " · ".join(p for p in parts if p)
+
+
+def _categories_row(categories) -> Gtk.Widget:
+    flow = Adw.WrapBox(child_spacing=6, line_spacing=6)
+    for name in categories[:12]:
+        pill = Gtk.Label(label=name, margin_top=2, margin_bottom=2,
+                         margin_start=8, margin_end=8)
+        pill.add_css_class("caption")
+        frame = Gtk.Box()
+        frame.add_css_class("cloudy-pill")
+        frame.add_css_class("cloudy-category")
+        frame.append(pill)
+        flow.append(frame)
+    return flow
+
+
+def _attachments_section(attachments, on_attachment) -> Gtk.Widget:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=8)
+    head = Gtk.Label(label=_("Attachments"), xalign=0)
+    head.add_css_class("heading")
+    box.append(head)
+    flow = Adw.WrapBox(child_spacing=6, line_spacing=6)
+    for att in attachments:
+        btn = Gtk.Button()
+        inner = Gtk.Box(spacing=6)
+        inner.append(Gtk.Image.new_from_icon_name("mail-attachment-symbolic"))
+        inner.append(Gtk.Label(label=att.get("name") or _("attachment"),
+                               ellipsize=Pango.EllipsizeMode.MIDDLE,
+                               max_width_chars=28))
+        btn.set_child(inner)
+        if att.get("url") and not att.get("downloadable"):
+            btn.set_tooltip_text(_("Open in the browser"))
+            btn.connect("clicked", lambda *_a, u=att["url"]: _open_uri(u))
+        elif on_attachment is not None:
+            btn.connect("clicked", lambda *_a, a=att: on_attachment(a))
+        else:
+            btn.set_sensitive(False)
+        flow.append(btn)
+    box.append(flow)
+    return box
+
+
 def build_invite_card(invite: dict, on_rsvp) -> Gtk.Widget:
     """The meeting-invite panel shown in an invite email: a status heading
-    (new / updated / cancelled), the event when/where, a Join button, then the
+    (new / updated / canceled), the event when/where, a Join button, then the
     Accept/Tentative/Decline bar. ``invite`` is the parsed iMIP dict from
     ``core.ics`` (iCalendar date fields); ``on_rsvp(action)`` answers it."""
     cancelled = invite.get("method") == "CANCEL" or invite.get("status") == "CANCELLED"
     if cancelled:
-        heading, accent = _("Meeting cancelled"), "error"
+        heading, accent = _("Meeting canceled"), "error"
     elif invite.get("sequence"):
         heading, accent = _("Updated invitation"), "warning"
     else:
@@ -167,11 +288,21 @@ def build_invite_card(invite: dict, on_rsvp) -> Gtk.Widget:
     return box
 
 
-def build_rsvp_bar(response, on_rsvp, *, title: str | None = None) -> Gtk.Widget:
+def build_rsvp_bar(response, on_rsvp, *, title: str | None = None,
+                   rich: bool = False, can_propose: bool = False,
+                   series: bool = False, start: str = "", end: str = "",
+                   all_day: bool = False) -> Gtk.Widget:
     """Accept / Tentative / Decline buttons with a one-line status above them
     (mirroring Teams' "✓ Accepted"). Shared by the calendar event detail and the
     Mail view's meeting-invite bar. ``on_rsvp(action)`` gets the raw action name
-    (accept | tentativelyAccept | decline)."""
+    (accept | tentativelyAccept | decline).
+
+    ``rich=True`` (the calendar detail) adds Outlook's response options and
+    calls ``on_rsvp(action, comment=…, send=…, series=…, proposed=…)``: an
+    optional message, "send a response" (off = answer silently), "the whole
+    series" for an occurrence, and — when ``can_propose`` — a new time
+    proposed with Tentative/Decline (``proposed`` = naive local
+    ``(start, end)`` datetimes, else ``None``)."""
     current = _norm_response(response)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=4)
     if title:
@@ -186,16 +317,83 @@ def build_rsvp_bar(response, on_rsvp, *, title: str | None = None) -> Gtk.Widget
     status.get_last_child().remove_css_class("dim-label")
     box.append(status)
 
+    message = send = whole = None
+    if rich:
+        message = Gtk.Entry(placeholder_text=_("Add a message (optional)"),
+                            hexpand=True)
+        box.append(message)
+        opts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        send = Gtk.CheckButton(label=_("Send a response"), active=True,
+                               tooltip_text=_("Off: answer without notifying "
+                                              "the organizer"))
+        opts.append(send)
+        if series:
+            whole = Gtk.CheckButton(label=_("Respond to the whole series"))
+            opts.append(whole)
+        box.append(opts)
+
+    def fire(action, proposed=None):
+        if not rich:
+            on_rsvp(action)
+            return
+        on_rsvp(action, comment=message.get_text().strip(),
+                send=send.get_active() or proposed is not None,
+                series=bool(whole is not None and whole.get_active()),
+                proposed=proposed)
+
     rsvp = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     rsvp.add_css_class("linked")
     for action, btn_label, state in _RSVP:
         btn = Gtk.Button(label=btn_label)
         if current == _norm_response(state):
             btn.add_css_class("suggested-action")
-        btn.connect("clicked", lambda _b, a=action: on_rsvp(a))
+        btn.connect("clicked", lambda _b, a=action: fire(a))
         rsvp.append(btn)
     box.append(rsvp)
+
+    if rich and can_propose and not all_day:
+        box.append(_propose_box(start, end, fire))
     return box
+
+
+def _propose_box(start: str, end: str, fire) -> Gtk.Widget:
+    """'Propose a new time' — a day + from/to, sent with Tentative/Decline."""
+    from .event_compose import DateButton
+    from .event_time import parse_hhmm, parse_naive
+
+    s_dt = parse_naive(start) or datetime.now().replace(minute=0, second=0)
+    e_dt = parse_naive(end) or (s_dt + timedelta(hours=1))
+    expander = Gtk.Expander(label=_("Propose a new time"))
+    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    day = DateButton(s_dt.date())
+    from_e = Gtk.Entry(text=s_dt.strftime("%H:%M"), width_chars=5, max_length=5)
+    to_e = Gtk.Entry(text=e_dt.strftime("%H:%M"), width_chars=5, max_length=5)
+    row.append(day)
+    row.append(from_e)
+    row.append(Gtk.Label(label="–"))
+    row.append(to_e)
+    inner.append(row)
+    buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+    def propose(action):
+        d = day.get_date()
+        sh, sm = parse_hhmm(from_e.get_text(), (s_dt.hour, s_dt.minute))
+        eh, em = parse_hhmm(to_e.get_text(), (e_dt.hour, e_dt.minute))
+        new_s = datetime(d.year, d.month, d.day, sh, sm)
+        new_e = datetime(d.year, d.month, d.day, eh, em)
+        if new_e <= new_s:
+            new_e = new_s + (e_dt - s_dt if e_dt > s_dt else timedelta(hours=1))
+        fire(action, (new_s, new_e))
+
+    for action, label in (("tentativelyAccept", _("Propose · Tentative")),
+                          ("decline", _("Propose · Decline"))):
+        btn = Gtk.Button(label=label)
+        btn.connect("clicked", lambda _b, a=action: propose(a))
+        buttons.append(btn)
+    inner.append(buttons)
+    expander.set_child(inner)
+    return expander
 
 
 def _responses_section(attendees: list) -> Gtk.Widget:
@@ -319,7 +517,8 @@ def _format_when(start: str, end: str, all_day: bool) -> str:
         return f"{_short_day(first)} – {_short_day(last)}" if last else start
     if all_day:
         if last:
-            return _("%s – %s · All day") % (_short_day(first), _short_day(last))
+            return _("%(first)s – %(last)s · All day") % {
+                "first": _short_day(first), "last": _short_day(last)}
         return _("%s · All day") % first
     start_t = start.partition("T")[2][:5]
     end_t = end.partition("T")[2][:5] if end and "T" in end else ""
@@ -356,8 +555,8 @@ def _ical_when(dtstart: str, dtend: str, all_day: bool) -> str:
         if end_day is not None and end_day > start.date():
             end_day -= timedelta(days=1)
         if end_day is not None and end_day > start.date():
-            return _("%s – %s · All day") % (
-                _short_day(first), end_day.strftime("%-d %b"))
+            return _("%(first)s – %(last)s · All day") % {
+                "first": _short_day(first), "last": end_day.strftime("%-d %b")}
         return _("%s · All day") % first
     start_t = start.strftime("%H:%M")
     if end is None:

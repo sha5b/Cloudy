@@ -34,16 +34,10 @@ Staged plan. Each stage is independently useful and testable on Fedora 44.
   `onedrive --create-share-link`.
 - Host user systemd units for the mount/sync daemons.
 
-## Stage 4 — Nautilus integration (the extras) ✅
-- App exports a **D-Bus sync-status service** (`io.github.sha5b.Cloudy`,
-  `…/Sync`): `StatusForPath`, `SyncPath`, `FreeUpSpace`, `CreateShareLink`,
-  `StatusChanged`.
-- `nautilus-python` (API 4.0) `InfoProvider` draws emblems and `MenuProvider`
-  adds *Copy share link / Free up space / Sync this folder*, all via D-Bus
-  (best-effort; silent when the app is not running).
-- Install with `make install-nautilus`.
-- Remaining: `CreateShareLink`/`FreeUpSpace`/`SyncPath` are accepted but their
-  effects land with the live mount/sync wiring (stage 5).
+## Stage 4 — Nautilus integration (retired)
+- A `nautilus-python` extension with a D-Bus status service shipped for a few
+  releases and was then removed. Mounts still appear in the file-manager
+  sidebar via a GTK bookmark; *Copy Share Link* moved into the in-app browser.
 
 ## Stage 5 — Full sync mode (offline copies)
 - Add `abraunegg/onedrive` selective sync as the opt-in alternative to mounting

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
 
 Cloudy is a **GTK4 / Libadwaita (Python / PyGObject)** super-app for **Microsoft 365 (OneDrive + Teams/SharePoint, Mail, Calendar)** and **Google (Gmail, Calendar, Drive)** on Fedora 44 (GNOME 50). It orchestrates proven backends (rclone for mounts; Microsoft Graph / Google REST for mail/calendar) rather than reimplementing them. Read `docs/ARCHITECTURE.md`, `docs/AUTH.md`, `docs/SECRETS.md`, `docs/ROADMAP.md` for depth.
 
-## Current status (v0.3.5, 2026-08-27)
+## Current status (v0.3.5 + the 2026-10-16 pass below)
 
 Working and shipped (RPM + Flatpak; `make release` reinstalls the user Flatpak so the running app == release):
 - **Sign-in** (Microsoft via MSAL, Google via loopback+PKCE), tokens in libsecret.
@@ -15,8 +15,8 @@ Working and shipped (RPM + Flatpak; `make release` reinstalls the user Flatpak s
 - **Mail** with Me/Teams/Shared sources, shared-mailbox add, pagination, Unread virtual folder, per-account folder memory, multi-select + arrow-nav + delete, search, CC/BCC, read-receipt request (MS), inline re-sign-in on scope errors, pop-out message window.
 - **Calendar** with Me/Teams/Shared sources, month grid + agenda, past events, RSVP for **both** MS and Google, "Live now" marker, multi-select/search/delete. Meeting-invite emails show an invite card with Accept/Tentative/Decline: Microsoft invites are detected as Graph `eventMessage`s (`$expand=microsoft.graph.eventMessage/event`) and answered via the real `/me/events/{id}/accept…` action (`sendResponse: true`, so organizer tracking updates); plain `.ics` invites keep the iMIP `METHOD:REPLY` path (`core/ics.py`). **Both providers aggregate secondary/shared-in calendars** into the Me source, and the notifier badges the Calendar tab with unanswered invitations (+ a "You're invited" banner).
 - **Chat** (MS Teams chats; Google Chat Workspace-only) and **Teams** (channels + OneNote) capabilities, work/school MS only — hidden for personal accounts.
-- **Activity** tab (first/default): aggregates recent mail + upcoming/unanswered invites + recent chats + Teams reacted/mentioned.
-- **Dashboard** (Pinned / Upcoming / Recent mail / Recent file changes, + Activity feed for work MS accounts), **Command palette** (Ctrl+K), **persistent offline cache**, **notifications** with DND/quiet-hours/relevance-tiers/per-source mute/digest batching, Nautilus D-Bus emblems + extension, secrets, rclone auto-provision.
+- **Activity** (header bell panel since 2026-10-16; was the first tab): aggregates recent mail + upcoming/unanswered invites + recent chats + Teams reacted/mentioned.
+- **Dashboard** (Pinned / Upcoming / Recent mail / Recent file changes, + Activity feed for work MS accounts), **Command palette** (Ctrl+K), **persistent offline cache**, **notifications** with DND/quiet-hours/relevance-tiers/per-source mute/digest batching, secrets, rclone auto-provision. (The Nautilus extension + D-Bus status service were removed in 2026-10; drives still appear in the file-manager sidebar via a GTK bookmark.)
 - 0.2.4 added RSVP + Activity; 0.2.5 added fuller mail headers, pop-out message window, accurate chat presence; 0.2.8 added per-account client cache, in-place Mail/Chat list updates, M365 share-link path resolution, RFC 5545 iCalendar parsing, pinned/checksum rclone provisioning, and Graph calendar/OneNote fixes; 0.2.9 added invite→calendar sync (mail RSVP updates your own calendar, cancellations removable), mail organization (right-click mark-unread/flag/move-to-folder, drafts save + resume), cache invalidation on every write (fixes stale event times), the /etc/localtime IANA timezone fix (CEST 400), the run_async toplevel-window fix (modals stuck on spinner), parser hardening, and the GraphClient per-domain split (graph_http/files/mail/calendar/chat/teams).
 - 0.3.2 (full Graph/Google client audit) added Graph-native meeting-invite cards + RSVP with organizer tracking, the pending-invitation Calendar badge/notification, nested Outlook mail folders, secondary-calendar aggregation for Microsoft, upload-session sends for >3 MB attachments, replies that keep the quoted thread (`comment`, not `message.body`), native Graph forward (keeps inline images/attachments), `Group.ReadWrite.All` (group replies 403'd on read-only; re-sign-in needed), chat-file permission grants (recipients could never open sent files), a fully async Nautilus extension (the sync `ManagedRoots` D-Bus call froze Nautilus), and the Google fixes: `calendar.calendarlist.readonly` scope (calendar list always 403'd), chat edit `updateMask`, own-message detection via OIDC `sub`, charset-aware body decoding, event pagination, rotated-refresh-token persistence, granular-consent 403 → "Re-sign in".
 - 0.3.3 made chat threads tell the whole story: Graph `systemEventMessage`s (member added — with the Teams-style shared-history suffix computed from `visibleHistoryStartDateTime` —, removed, left, chat renamed, call started/ended) render as centered status rows (`_system_event_row` in `graph_chat.py` → `_system_row` in `chat_view.py`; unknown event kinds are hidden, not noise), and deleted messages keep a dim "X deleted this message" tombstone (row flag `deleted`) instead of being filtered out of the page. Neither row type gets the message context menu/selection.
@@ -24,6 +24,196 @@ Working and shipped (RPM + Flatpak; `make release` reinstalls the user Flatpak s
 **Verification convention** (applies to nearly every change below): GUI cannot be driven from a headless/agent shell (Wayland handoff kills the wrapper shell, exit 144). So changes are verified by `make build` + `make test` (4–5 meson validators + the `tests/unit/` logic suite, 153 tests) + `make lint` (py_compile) + `make ruff` + a **headless import/instantiate smoke test** (`gi.require_version` then import/instantiate each widget module — `window.py`/`application.py` can't be imported standalone, their `Gtk.Template` needs the compiled gresource), then the user runs `make run`/`make flatpak-run` to eyeball. "Not yet eyeballed" boilerplate is omitted per-entry below.
 
 ---
+
+## Latest pass (2026-10-16) — cleanup, parity, presence (uncommitted until reviewed)
+
+What changed, in one place (details in CHANGELOG "Unreleased" and the
+sections below):
+- **Mounts** run in their own systemd user scope and outlive the app (root
+  cause of "drives drop / slow startup"); longer listing/file caches; locked +
+  atomic `mounts.json`/bookmark writes. See "Mount daemons live in their own
+  systemd user scope" below.
+- **Nautilus extension + D-Bus status service removed**; Copy Share Link moved
+  into the in-app browser.
+- **Chat**: Teams-parity pass (files any size, quoted replies, reactions,
+  pins, GIF/code/cards, scroll anchoring + "new messages" pill), then
+  presence publishing (`core/presence.py`) + modified-since polling +
+  reaction notifications. No "Open in Teams" hop — Cloudy is the client.
+- **Calendar**: Day/Work week/Week time grid (`month_grid.TimeGrid`), drag to
+  reschedule, recurrence, free/busy, attachments, colours, search. View mode +
+  hidden calendars persist in `~/.config/cloudy/calendar-view.json`.
+- **Mail**: reply/forward keep edits, archive/junk/Undo, folder CRUD,
+  categories/labels, server filters, autosaved drafts, scheduled send (MS),
+  `.eml` save/open (`application._open_eml`).
+- **UI sweep**: responsive to 360 px (breakpoints; calendar too), HIG
+  capitalization, Keyboard Shortcuts dialog, confirmations for destructive
+  actions, Ctrl+I/Ctrl+U mark read/unread.
+- **Icons**: generated from `data/icons/logo-source.svg` by
+  `scripts/make-icons.py`; theme-aware via `core/theme_icon.py`.
+- **Account ids are never reused** (`AccountRegistry.new_id` random suffix);
+  removal purges `"<id>:"` cache entries.
+- **Re-consent needed**: `Presence.ReadWrite` (Microsoft) — existing accounts
+  sign out → in once.
+- **Not yet eyeballed live**: everything above passed `make test` + headless
+  widget smokes/offscreen renders only. Live-check lists are in each feature
+  section.
+- **Contacts + mail gaps (built, 2026-10-16, second half)** — see the
+  section "Contacts tab, recipient suggestions, mail gaps" below.
+- **Header redesign + server contacts (2026-10-16, late)** — five tabs
+  (Files/Mail/Calendar/Chat/Board), Activity → header bell panel, Contacts →
+  own window with Directory/Frequent/Other/My Contacts sources. See
+  "Header redesign + contacts from the server" below.
+- **Re-consent bundle**: `Presence.ReadWrite` + `MailboxSettings.ReadWrite`
+  + `User.ReadBasic.All` (Microsoft) and `contacts` (write) + `directory.readonly` +
+  `gmail.settings.basic` (Google) — one Sign Out → Sign In per account.
+
+### Header redesign + contacts from the server (2026-10-16, late)
+User feedback: "contacts are not loaded — I want the ones from the servers"
+and "the tab bar looks ridiculous" (seven unevenly spaced tabs + two bundled
+tab icons rendering as blank boxes).
+- **Tabs** (`widgets/account_header.py`): `TAB_ORDER` = Files, Mail,
+  Calendar, Chat, Board (`account_tabs(caps, is_personal=)` drops Chat/Board
+  for consumer accounts); `initial_tab()` = remembered tab, else **Mail**.
+  Header: Refresh at the start; **people** button (Contacts) + **bell**
+  (Activity) at the end. Below 760sp the switcher goes to Adw's NARROW
+  policy (icon over label — "Cal…"/"Bo…" ellipsized otherwise); below
+  560sp it's swapped for the account name + a bottom `ViewSwitcherBar`.
+  Only the last matching breakpoint applies, so each narrower one repeats
+  the wider ones' setters.
+- **Activity** = `Adw.OverlaySplitView` (sidebar at END, `pin_sidebar=True`
+  — without it every breakpoint (un)collapse hid/showed the panel on its
+  own) wrapping the account page; `BellButton.button.active` ↔
+  `show-sidebar` (bidirectional). Docked ≥920sp, overlaid below, full width
+  below 560sp (`sidebar-width-fraction` 1.0 + huge max width) with its own
+  back button. `ActivityView(columns=1, on_items=)` — panel mode drops the
+  section blurbs, wraps titles, keeps times whole. Badge =
+  `activity_view.attention_count(items, seen)`: invites awaiting a reply +
+  mentions/reactions newer than the last panel open (`_activity_seen`,
+  in-memory); seeded from `notifier.pending_invites_count` before the feed
+  loads. The ActivityView is built on account show (it used to be the
+  default tab, so no extra network cost).
+- **Contacts window** (`widgets/contacts_window.py`): non-modal
+  `Adw.Window`, one per account (`window._contacts_windows`), size in
+  `~/.config/cloudy/contacts-window.json`, Escape closes, Ctrl+F searches,
+  initial focus on the search entry (otherwise the first row grabbed focus,
+  got selected and — on a narrow window — opened its card). Pick mode
+  (`open_contacts(account, pick_fn=)`): the composer's To/Cc/Bcc fields have
+  an address-book icon (`RecipientEntry.enable_address_book`) → card shows
+  only **Add to Recipients** → `RecipientEntry.add_recipient`.
+- **Deep links**: `AccountSurfacesMixin.open_account_tab` (mixin so it's
+  unit-testable without the template) routes "activity" → panel,
+  "contacts" → window, anything else → the tab if present. Command palette
+  lists the tabs + Activity + Contacts. Window actions `win.activity`
+  (Ctrl+Shift+A) and `win.contacts` (Ctrl+Shift+C), in the Shortcuts dialog.
+- **Contact sources** (`core.contacts.contact_sources` /
+  `available_sources` / `SOURCE_METHODS`): MS work = Directory, Frequent,
+  My Contacts; MS personal = Frequent, My Contacts; Workspace = Directory,
+  Other Contacts, My Contacts; consumer Gmail = Other Contacts, My Contacts
+  (first = default; a client lacking a page method doesn't offer that
+  source — `clients.client_class_for` probes the class without building
+  auth). Graph: `list_directory_page` (`/users?$select=…&$top=999&$orderby=
+  displayName`, nextLink paging, 403 on the extended `$select` → retry with
+  `USER_SELECT_BASIC`), `search_directory_users` (`$search="displayName:q"
+  OR "mail:q"`, `$count=true`, `ConsistencyLevel: eventual`), `user_photo`,
+  `list_frequent_page` / `search_frequent` (`/me/people`, persons only).
+  Google: `list_directory_page` / `search_directory_users`
+  (`listDirectoryPeople` / `searchDirectoryPeople`,
+  `DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE`), `list_other_contacts_page` /
+  `search_other_contacts` (readMask limited to names/emails/phones/photos).
+  Server entries carry `source` + `read_only`; the card hides Edit/Delete
+  and shows **Save** (= `create_contact(copy_fields(c))`). Cache keys:
+  My Contacts unchanged (`<id>:contacts:list:<group|all>`), others
+  `<id>:contacts:list:<source>`. Empty / scope / error states are full-pane
+  status pages in the list column (`_list_stack` "status").
+- **Why contacts "didn't load"**: the tab listed only `/me/contacts` (the
+  personal Outlook folder) — empty for most work users, so it said "No
+  contacts yet." No scope or cache bug found: Google reads still work on
+  `contacts.readonly` tokens (GoogleAuth ignores the requested scopes; a
+  granular-consent 403 is caught by `is_scope_error`), and MSAL returns no
+  token for unconsented scopes → "Sign In Again".
+- **Recipient pool**: `RecipientSource` merges the cached Directory list
+  (`<id>:contacts:list:directory`) into the suggestions;
+  `GraphClient.search_directory` adds `/users` hits when `/me/people` has
+  fewer than the limit (errors ignored — no scope, personal account).
+- **Icons**: `cloudy-chat-symbolic` / `cloudy-board-symbolic` redrawn as
+  plain single-colour paths (the old half-opacity layers rendered as a grey
+  block). The "blank boxes" in the earlier renders were the harness: its
+  StubApp used another application id, so `/io/github/sha5b/Cloudy/icons`
+  wasn't on the icon theme path — the real app resolves them.
+- **Scope**: `User.ReadBasic.All` (`SCOPES_DIRECTORY`) added to the bundled
+  Microsoft sign-in — another reason for the one Sign Out → Sign In.
+- **Live-check**: (1) re-consent a work account → Contacts opens on
+  Directory with the whole tenant; scroll to page 2 (>999 users), Enter-search
+  a surname, open someone → photo, Save → appears in My Contacts; (2) a
+  tenant that hides `department`: list still loads (basic select retry);
+  (3) un-reconsented account → Directory shows Sign In Again, Frequent/My
+  Contacts still work; (4) Workspace → Directory; consumer Gmail → Other
+  Contacts; (5) bell badge counts an invite + a fresh @mention, opening the
+  panel drops the mention; resize 1440 → 900 → 360 with the panel open;
+  (6) composer To field → address-book icon → Add to Recipients (twice);
+  (7) dashboard/palette "Contacts"/"Activity" entries and notification
+  clicks land on the new surfaces; (8) Ctrl+Shift+A / Ctrl+Shift+C.
+
+### Contacts tab, recipient suggestions, mail gaps (2026-10-16)
+- **Contacts capability** (`interfaces.ContactsCapability`, both modules) →
+  `widgets/contacts_view.py` (split view, A–Z sections via a header func,
+  paging on scroll, Enter = server search, group dropdown, card with
+  Email/Chat/New Event, Edit/Delete) + `widgets/contact_editor.py`
+  (non-modal `EditorWindow`). *Superseded the same day*: Contacts is no longer
+  a tab — see "Header redesign + contacts from the server" below.
+  Cache keys `<id>:contacts:list:<group>`, `<id>:contacts:groups`,
+  `<id>:contacts:pool`; every write calls `invalidate_cached(app, id,
+  "contacts")`. Shapes in `core/contacts.py` (pure).
+- **Clients**: `graph_contacts.py` (contacts, contact folders, People search,
+  DL expansion via `/groups?$filter=mail eq` + `transitiveMembers`),
+  `graph_mail_settings.py` (automatic replies, messageRules, Block sender →
+  Junk, Focused override); `gmail/google_people.py` (connections, groups via
+  `memberResourceNames` + `people:batchGet`, etag-guarded `updateContact`,
+  `searchDirectoryPeople`), `gmail/google_settings.py` (vacation, filters,
+  Block → Trash). `list_messages_page(sort=)` (Graph `$orderby` + a lead
+  `$filter` clause on the same property; a 400 on a non-date sort falls back
+  to date order); `get_message` now returns `unsubscribe` (Graph via
+  `$select=internetMessageHeaders`).
+- **`widgets/recipient_entry.py`**: `RecipientEntry` (a `Gtk.Entry`, so
+  callers keep `get_text()`), suggestion popover, 250 ms debounce +
+  generation counter for stale directory answers, capture-phase keys so
+  Escape closes the popover not the composer. `RecipientSource` per window.
+  Use `core.contacts.recipient_addresses()` (handles `;` and quoted names)
+  instead of `getaddresses` for recipient fields.
+- **Mail view**: `group_threads` (`core/mailtools.py`) drives the threaded
+  list — heads keyed `thread:<conversation id>`, children by message id, so
+  `patch_listbox` stays incremental; a collapsed head acts on every message
+  of the thread (`_thread_mids`). A non-default sort is transient (not merged
+  into the cache, no live merge). View options live in
+  `~/.config/cloudy/mail-view.json` (no GSettings key); tests patch
+  `mailtools.load/store_mail_view_prefs`. Signature: `Account.signature_html`
+  (rich) + `signature` (plain fallback), edited in `mail_settings.SignatureWindow`.
+- **`source_nav.clear_listbox` only removes rows now** — a list with a header
+  func also parents its header widgets in the listbox ("Tried to remove
+  non-child" otherwise).
+- **Not feasible / not done**: Outlook *personal contact groups* (contact
+  lists) aren't in Graph v1.0 — only contact folders; Gmail can't sort or
+  file filters into Spam (the API refuses SPAM in filters), Gmail filters
+  have no on/off and no in-place edit; editing an existing rule is
+  delete + create; pictures in signatures are dropped; Graph rule conditions
+  beyond sender/subject are shown but not editable.
+- **Known**: the composer and the mail reader header are still wider than
+  360 px (the rich-editor toolbar is 388 px; the reader header with Archive
+  needs 422 px) — pre-existing, not from this pass.
+- **Live-check list**: (1) re-consent both providers once; (2) Contacts: page
+  through a large address book, search, open a Google contact with a photo,
+  create/edit/delete, create/delete a folder/group, Email/Chat/New Event;
+  (3) To field: type 2+ letters of a colleague not in contacts → directory
+  hit (MS work, Workspace); consumer Gmail shows only saved contacts; pick a
+  Google group → members; Ctrl+Enter on a DL → members; (4) Automatic
+  replies on/off + scheduled, both providers (Graph returns times in UTC?
+  verify); (5) Rules: create, toggle, delete; Block Sender on a mail → rule
+  + message in Junk/Trash; (6) Focused/Other filter + Move to Other (check
+  the override appears in Outlook web); (7) sort by Sender/Subject/
+  Importance with the Unread filter (confirm no 400 fallback), Load older
+  keeps the order; (8) Group by Conversation with live new mail; (9)
+  Unsubscribe on a real newsletter (one-click, mailto, web); (10) Print with
+  and without WebKit; (11) rich signature in new/reply/forward.
 
 ## Standing gotchas & known limitations
 
@@ -53,10 +243,30 @@ Working and shipped (RPM + Flatpak; `make release` reinstalls the user Flatpak s
   file — and under `--vfs-cache-mode full` each thumbnail downloads the file.
   There is no app-side lever for this; it is a user setting
   (`gsettings set org.gnome.nautilus.preferences show-image-thumbnails never`).
-- **`nautilus-python` is a separate package** (Fedora 44 ships 4.1.0; there is
-  no `python3-nautilus`). Without it Nautilus never loads
-  `cloudy_nautilus.py` at all. `Nautilus.MenuItem` takes only `name` and
-  `label` — `icon`/`priority`/`tip` were removed and passing them raises.
+- **Mount daemons live in their own systemd user scope** (`MountManager._detached_prefix`:
+  `systemd-run --user --scope --collect … rclone mount … --daemon`). GNOME
+  D-Bus-activates Cloudy into `dbus-:1.x-io.github.sha5b.Cloudy@0.service`
+  (`KillMode=control-group`), so before this every `rclone mount --daemon` —
+  forked and setsid'd but still in that cgroup — was killed when the app quit,
+  and each launch had to remount everything (the "slow / not staying mounted"
+  report). Now drives stay up until the user unmounts or logs out; startup only
+  remounts what died. Falls back to a plain `--daemon` when no systemd user
+  manager is reachable (probed once per process).
+- **`mounts.json` and the GTK bookmarks file are written under `_files_lock`
+  with an atomic rename** — the startup remount runs mounts in parallel, and
+  unsynchronized read-modify-write lost entries.
+- **The Nautilus extension and the D-Bus status service were removed.** The
+  sidebar entry is just the GTK bookmark; *Copy Share Link* lives in the in-app
+  browser's right-click menu (Microsoft only). `provisioner.remove_legacy_nautilus_extension`
+  deletes a per-user copy an older release installed.
+
+- **The app icon follows the colour scheme** (`core/theme_icon.py`): icon themes
+  have no dark/light app-icon mechanism, so on every `Adw.StyleManager` `dark`
+  flip we copy the matching variant (bundled in the gresource, SVG + 8 PNG
+  sizes — PNGs because this system's GdkPixbuf has no SVG loader, and a system
+  PNG would win exact-size lookups) into `$XDG_DATA_HOME/icons/hicolor`, which
+  shadows the installed icon. Skipped in Flatpak (can't write the host dir).
+  The uninstall script removes the copies. Generated by `scripts/make-icons.py`.
 
 ### Architecture / conventions
 - **Tabs are built lazily** (`window._build_tab`, driven by
@@ -86,6 +296,19 @@ Working and shipped (RPM + Flatpak; `make release` reinstalls the user Flatpak s
 - Flat **per-person** palette: `_avatar` adds `cloudy-avatar-c{0..7}` by a stable byte-sum hash of the contact name (`_avatar_color_index`); palette `.cloudy-avatar-cN avatar` in `style.css` (solid fills, white initials).
 - **Presence dot** is **CSS-drawn** (a sized `Gtk.Box` with `.cloudy-presence`/`-{state}`), not a `media-record-symbolic` icon, so it can't go missing under a runtime theme; Offline/unknown shows a grey dot. `_on_presence` merges **without downgrading** a known availability to blank/unknown (the second per-chat fetch often returns `PresenceUnknown` and a blind `dict.update` erased a freshly-resolved status). Don't reintroduce the removed `print("[presence] …")` diagnostics.
 
+### Own presence publishing (2026-10)
+- Cloudy now **publishes** the user's Teams presence (before, it only read others' — a Cloudy-only user decayed to Away → Offline). `core/presence.py::PresencePublisher` (started next to the notifier in `application.do_activate`, `shutdown()` first thing in `do_shutdown`) owns one `PresenceState` per Microsoft work/school account (personal + Google skipped).
+- Graph `POST /me/presence/setPresence` with `sessionId` = the app's Azure client id (`app.microsoft_client_id()`), `Available/Available` or `Away/Away`, `expirationDuration=PT10M`, re-posted every 4 min (`REFRESH_S`) and immediately on a state change. Away after 5 min idle (`IDLE_AWAY_MS`) via **async** `org.gnome.Mutter.IdleMonitor.GetIdletime` on the session bus (`/org/gnome/Mutter/IdleMonitor/Core`); the first D-Bus failure switches to a fallback of "time since a Cloudy window was focused". Flatpak needs `--talk-name=org.gnome.Mutter.IdleMonitor` (added to the manifest).
+- Quit: `clearPresence` (same sessionId) for each published session in daemon threads, joined with a **2 s total budget**; an unfinished request just lets the session lapse within 10 min.
+- New scope **`Presence.ReadWrite`** (`SCOPES_PRESENCE_WRITE`, kept separate from `SCOPES_PRESENCE` so reading keeps working on older tokens). A scope/401/403 failure parks that account for 30 min (`SCOPE_RETRY_S`, no retry storm, no toast) and sets `state.error = "scope"`, which the Chat status menu shows as an inline **Re-sign in**. A successful manual status change un-parks it (`retry`).
+- **Status picker** (`chat_view._build_status_button`): own avatar + dot in the Chat list header (work/school only). `setUserPreferredPresence` with Available / Busy / Do not disturb / Be right back / Appear away / Appear offline (`Offline`+`OffWork`), "Clear after" 1 h / 4 h / Today (minutes to local midnight) / Don't clear (= Graph's default: 1 day for Busy/DND, 7 days otherwise — Graph has no "never"); **Reset status** = `clearUserPreferredPresence`. The dot reads `GET /me/presence` (60 s presence tick, on menu open, 3 s after a change since Teams aggregates asynchronously). The preferred presence overrides the session; the heartbeat keeps running under it.
+
+### Chat polling: modified-since + reaction notifications (2026-10)
+- The open-thread poll only fetches the newest page ordered by `createdDateTime`, so reactions/edits/deletes on anything above it never arrived. `_kick_poll` now also runs (throttled to every 15 s, `_MOD_POLL_SECONDS`) `graph_chat.chat_messages_modified_since` → `GET /chats/{id}/messages?$top=50&$orderby=lastModifiedDateTime%20desc&$filter=lastModifiedDateTime%20gt%202026-10-16T09:30:00.123Z` (`modified_since_url`; datetime **unquoted** UTC-Z via `graph_utc`, spaces `%20`, never a raw `+`). Rows carry `modified`; the per-chat watermark (`_mod_marks`) is seeded from the first page's newest server stamp and advanced to the newest returned `lastModifiedDateTime`. `_apply_modified` patches only messages already held (cache + `_update_one_bubble` per changed row, scroll held via `_pin_value`/`_hold_position`), so no rebuild and no jump; unknown ids are ignored (new messages come from the page poll). A `Graph 400` (filter rejected) sets `_mod_unsupported` and silently falls back to page-only polling.
+- Reaction rows now include `reactors: [{id, name, at}]` (others only; mine stays `mine=True`).
+- **Reaction notifications** (`notifications._poll_reactions`, triggered from `_on_chat`): every 4 min per account, the 10 most recently active chats get the same modified-since query against a notifier-side watermark. `new_reactions_on_mine` keeps reactions by others on **my** messages whose `createdDateTime` is after the watermark, deduped by `message/emoji/user` key. First sweep per chat = silent baseline (also after restart — watermarks are in-memory); muted chats and the open+focused chat stay quiet; banners obey `_allowed(2)` (DND/quiet hours/notify-level). Banner "Name reacted 👍 to your message: snippet", id `react-{acct}-{chat}-{msg}`, deep-links via `app.notify-open-chat`. A 400 disables the sweep for that account.
+- Tests: `tests/unit/test_presence_publish.py` (state machine, publisher eligibility/quit, request bodies + URL encoding, in-place patching, fallback, reaction dedupe/baseline/mute/level).
+
 ### Read receipts — standing limitation
 Neither Graph nor Google exposes whether *another* person read your **chat** message (it's a private Teams feature); the chat status glyph stays Sent/Sending (`_status_glyph`/`_apply_status` shows ONE glyph on my most-recent message: clock→check, **no "Seen"/eye**). **Email** is the only place a read receipt is possible — implemented via Graph `isReadReceiptRequested`, gated to Microsoft accounts in the composer.
 
@@ -98,7 +321,7 @@ A first attempt stopped poll/presence timers on `unrealize`, but `Adw.ViewStack`
 - **Google Chat for personal accounts**: the Chat *product* exists for consumer Gmail but the Chat *REST API* requires a Business/Enterprise Workspace account. Hiding the Chat tab for personal Google accounts (`window.py` `is_personal` filter) is correct. Nothing to build.
 - **Delegated/shared Gmail mailboxes**: Gmail has no end-user delegated-mailbox REST access (needs domain-wide delegation via a service account + admin) — impossible for a desktop OAuth app.
 - **Accessing your *own* address as a "shared" source** returns Graph 403 ErrorAccessDenied — expected; use the **Me** source.
-- **Not feasible for a delegated desktop client** (don't promise): typing indicators, chat read receipts, true push (we poll), threaded chat replies. (Mute/pin/hide chat *were* later built; the no-promise note predates that.)
+- **Not feasible for a delegated desktop client** (don't promise): typing indicators, chat read receipts ("Seen"), true push (we poll — change notifications need a public HTTPS endpoint), adaptive-card submit actions, link-preview generation, native per-chat mute/pin-to-top (kept local), starting calls (Join opens the meeting URL), stickers/GIF search (needs a Giphy key). Quoted replies (`messageReference`), pinned messages, hide/leave chat and file upload sessions *are* built (2026-10 parity pass).
 - **`meetingMessageType`** can't be `$select`ed or entity-cast on the messages endpoint (both 400) — the "X accepted" card was dropped; empty meeting-response emails fall back to a "No message content" placeholder.
 
 ---
@@ -135,16 +358,16 @@ A first attempt stopped poll/presence timers on `unrealize`, but `Adw.ViewStack`
 - **Conversation threading** in Mail: the list is a flat `ListBox` entangled with pagination, optimistic send-reconcile, unread filter, multi-select and search; grouping by Graph `conversationId` / Gmail `threadId` is a few-hundred-line rewrite + client shape changes. Own focused pass.
 - **Send outbox** (queue/retry sends offline): pairs with the offline cache but a separate non-trivial surface.
 - **Google Tasks**: net-*new* (Microsoft To Do isn't in the app either), not parity — candidate for a future shared Tasks capability.
-- **Free/busy `getSchedule`, week/day calendar views, unified cross-account inbox/agenda.**
+- **Unified cross-account inbox/agenda.** (Free/busy `getSchedule` and Day/Work week/Week time-grid views were built in the 2026-10 calendar parity pass; view mode + hidden calendars persist per account in `~/.config/cloudy/calendar-view.json`.)
 - **Arbitrary file attachments** in chat (non-image PDFs/docs): OneDrive upload then reference as a `reference` attachment.
 - **Forward into an existing chat** (chat picker) — today Forward opens a *new* chat prefilled.
 - **Google Chat write ops** (image send, edit, reactions, member list, message search) are stubbed (`GoogleError`/`[]`) — needs Workspace media-upload + APIs.
 - **Streaming sync activation**: when sync type = `stream`, auto-mount the account's libraries at startup (today disabled; only `full` bisync wired).
-- **Live transfer status**: mount rclone with `--rc`, poll `core/stats` for ↓/↑, feed the D-Bus service so Nautilus shows transferring/online — also a better source for Dashboard "Recent file changes" than walking the mount.
+- **Live transfer status**: mount rclone with `--rc`, poll `core/stats` for ↓/↑ in the Files tab — also a better source for Dashboard "Recent file changes" than walking the mount.
 - **Multi-account-per-module**: the Accounts on/off switch toggles the whole module; if multiple same-provider accounts become common, add a real per-account `enabled` flag.
 - **Notifications P2** (from the CSCW/HCI research backlog): **Meeting auto-focus** (derive in-meeting state from the user's own calendar, auto-suppress tier-2 — coarse only, never expose meeting titles; gate behind a setting, keep items recoverable via badges since misfires silently swallow notifications); **Dashboard catch-up** ("since you were away" unread markers + per-channel unread counts — NOTE: cheap per-channel unread isn't available from Graph; chats half feasible, channels need a workaround). #6 "appear offline / invisible" deliberately dropped per the user. Research flagged no direct evidence on threading-vs-linear or grounding/search — separate pass.
 - **OneNote edit fidelity (v1 limitation)**: editing an existing page seeds the rich-text editor from **plain text**, so existing formatting is lost on save (new pages are full fidelity).
-- **Contacts dropdown** only suggests after Sign Out → Sign In per account (grants `People.Read` / `contacts.other.readonly`). If still missing after re-consent, `GtkEntryCompletion` is deprecated/flaky in GTK4 — replace `compose_view._setup_completion` with a custom suggestion popover.
+- ~~**Contacts dropdown**~~ — done 2026-10-16: `GtkEntryCompletion` replaced by `widgets/recipient_entry.py` (custom popover, all contacts + live directory search).
 
 ---
 
@@ -228,7 +451,7 @@ All in `modules/microsoft365/mounts.py` (+ `widgets/files_view.py`, `application
 ### 0.2.4 release — RSVP + Activity feed (2026-06-18)
 - Calendar RSVP works for MS *and* Google (Google gained `respond_event`; calendar was always writable, old `can_respond=False` was just unimplemented); unanswered invites render dimmed-but-clickable (`responseStatus` now in the list query).
 - Meeting-invite **emails** show Accept/Tentative/Decline sending a standards `METHOD:REPLY` iMIP via new `core/ics.py` (parser + reply builder).
-- New **Activity** tab (`widgets/activity_view.py`), first/default — aggregates recent mail + upcoming/unanswered invites + recent chats; MS adds "reacted to"/"mentioned you" via `GraphClient.recent_chat_activity()` (bounded scan of 8 most-recent chats).
+- New **Activity** tab (`widgets/activity_view.py`; now the header bell panel) — aggregates recent mail + upcoming/unanswered invites + recent chats; MS adds "reacted to"/"mentioned you" via `GraphClient.recent_chat_activity()` (bounded scan of 8 most-recent chats).
 - Image viewer (`media_window.py`): scroll-zoom + drag-pan; multi-image chat messages lay out as an `Adw.WrapBox` gallery. Composer gained `isReadReceiptRequested` toggle (MS only).
 - CI: `.github/workflows/release.yml` bumped checkout@v4→v6, action-gh-release@v2→v3 (Node 20→24). Release recipe: `gh release create vX.Y.Z --target main --notes-file <section>` creates the tag (triggers build) and sets notes at create time.
 
@@ -326,15 +549,14 @@ make release        # builds RPM + Flatpak bundle and reinstalls the bundle
 ## How it works (key decisions)
 - **Auth**: system browser + loopback. MS = MSAL (`core/auth/msal_graph.py`); Google = loopback+PKCE on urllib (`core/auth/google_oauth.py`). Tokens in libsecret (`core/secrets.py`). Sign-in requests **all** scopes up front (Files+Teams+Channels+Notes+Groups+Mail+Calendar+Chat+`Mail.ReadWrite.Shared`+People) so one consent covers everything.
 - **Shared/group sources** (MS): `list_shared_folders`/`list_shared_events` use `/users/{address}` + `Mail.ReadWrite.Shared`; group mail/calendars use `/groups/{id}` + `Group.Read.All`. IDs prefixed `shared:<addr>:` / `group:<id>:` so `get_message`/`get_event` route back. Mail & Calendar share the Me/Teams/Shared model; scaffolding in `widgets/source_nav.py` (`SourceTabs`, `run_async`, `clear_listbox`, placeholders, `is_scope_error`, `present_add_shared_dialog`, pin helpers).
-- **Files = rclone mounts** (`modules/microsoft365/mounts.py`): rclone does its own browser auth (built-in app id), reused per account. Mount → live two-way FUSE network drive + GTK sidebar bookmark → appears in Nautilus. **Mount layout** (`mount-layout`): `one-folder` (global mount location) or `individual` (per-account `Account.mount_location`); `mountpoint_for`/`mount` take an optional `base`, `account_mount_base(loc)` resolves it.
+- **Files = rclone mounts** (`modules/microsoft365/mounts.py`): rclone does its own browser auth (built-in app id), reused per account. Mount → live two-way FUSE network drive (own systemd user scope, outlives the app) + GTK sidebar bookmark → appears in the file-manager sidebar. **Mount layout** (`mount-layout`): `one-folder` (global mount location) or `individual` (per-account `Account.mount_location`); `mountpoint_for`/`mount` take an optional `base`, `account_mount_base(loc)` resolves it.
 - **In-app browser** (`widgets/file_browser.py`): Files tab is an `Adw.NavigationView` — Libraries (mount toggles) at root; a mounted library row pushes a `FileBrowserPage`. Listing off-thread; `recent_changes(roots)` (bounded) powers the Dashboard.
 - **Offline sync** (`core/sync.py`): `default-sync-type=full` + per-account toggle → `rclone bisync` into `…/cloudy/synced` on a timer. `stream` disables the per-account toggle (mounting stays manual); auto-mount-on-login not built.
 - **Caching**: `core/cache.py` MemoryCache on `app.cache` (SWR, 90s TTL, persisted to disk); Refresh invalidates per account.
-- **Nautilus**: D-Bus status service (`core/dbus_service.py`); host extension draws emblems + menu (`make install-nautilus`).
 - **UI shell** (`window.py`): sidebar (Overview + accounts) → per-account `ViewSwitcher` over the capability tabs; `open_mail(account, mid)` / `open_account_tab(account, tab)` deep-link entry points. A turned-off account shows "Turned off".
 - **Application lifecycle** (`application.py`): `CloudyApplication(Adw.Application)` with `HANDLES_OPEN` (system Mail/Calendar handler): `do_open` routes `mailto:` → `ComposeWindow`, `.ics` → `EventWindow`. Owns registry, cache, engine, secrets, sync_manager, notifier. Background mode (`run-in-background`, default off): close-request hides + `app.hold()`.
 - **Preferences** (`preferences.py`): **General** (Mount location · layout · caching · sync type · Start at login + slimmed Background group), **Notifications** (Alerts + Quiet hours), **Accounts** (per-account `ExpanderRow`: services on/off = `enabled-modules`, Sign In/Out, Remove; Sync files offline + Mount location).
 - **Pinning ("star")**: ★ in Mail/Calendar/Teams/Chat toggles `Account.pinned_sources` `{kind, source, id, name, **extra}`; Dashboard renders them.
 
 ## Layout
-`src/cloudy/{main,application,window,preferences,account_dialog}.py`; `core/` (interfaces, plugin_engine, account_registry, secrets, cache, credentials, provisioner, dbus_service, sync, notifications, ics, eds_publish, gi_compat, auth/); `modules/microsoft365/` (graph, files, mounts, abraunegg); `modules/gmail/` (google_client); `widgets/` (files/mail/calendar/dashboard/message/event/chat/teams/activity/media views, source_nav, file_browser, clients, editor_window, format, event_time, command_palette, month_grid, metrics). Data in `data/` (gschema, desktop, metainfo, blueprints, icons); Flatpak manifest `io.github.sha5b.Cloudy.yml`.
+`src/cloudy/{main,application,window,preferences,account_dialog}.py`; `core/` (interfaces, plugin_engine, account_registry, secrets, cache, credentials, provisioner, sync, theme_icon, notifications, ics, eds_publish, gi_compat, auth/); `modules/microsoft365/` (graph, files, mounts, abraunegg); `modules/gmail/` (google_client); `widgets/` (files/mail/calendar/dashboard/message/event/chat/teams/activity/media views, source_nav, file_browser, clients, editor_window, format, event_time, command_palette, month_grid, metrics). Data in `data/` (gschema, desktop, metainfo, blueprints, icons); Flatpak manifest `io.github.sha5b.Cloudy.yml`.

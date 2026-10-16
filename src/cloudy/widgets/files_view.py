@@ -21,7 +21,13 @@ from ..modules.microsoft365.mounts import (
     MountManager, forget_mount, mount_base_for, record_mount,
 )
 from .file_browser import FileBrowserPane
-from .source_nav import clear_listbox, is_scope_error, message_row, run_async
+from .source_nav import (
+    clear_listbox,
+    friendly_error,
+    is_scope_error,
+    message_row,
+    run_async,
+)
 
 
 class FilesView(Adw.Bin):
@@ -46,15 +52,19 @@ class FilesView(Adw.Bin):
         list_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                          vexpand=True, child=self._list)
         sidebar_tb = Adw.ToolbarView()
+        # No custom title widget (the page title then gets the standard bold
+        # title style) and no back button (the account header has one).
         sidebar_tb.add_top_bar(Adw.HeaderBar(
             show_start_title_buttons=False, show_end_title_buttons=False,
-            title_widget=Gtk.Label(label=_("Libraries"))))
+            show_back_button=False))
         sidebar_tb.set_content(list_scroll)
         sidebar_page = Adw.NavigationPage(title=_("Libraries"), tag="libraries")
         sidebar_page.set_child(sidebar_tb)
 
         # -- right pane: the file browser --------------------------------
-        self._pane = FileBrowserPane(window)
+        self._pane = FileBrowserPane(
+            window, share_link_fn=self._share_link
+            if account.provider == "microsoft" else None)
         self._pane.show_placeholder(_("Mount a library, then click it to browse."))
         content_page = Adw.NavigationPage(title=_("Files"), tag="browser")
         content_page.set_child(self._pane)
@@ -78,6 +88,16 @@ class FilesView(Adw.Bin):
         # Stop the sync-status poll when the tab isn't visible (nothing to show).
         self.connect("unmap", lambda *_: self._cancel_status_poll())
         self.connect("destroy", lambda *_: self._state.disconnect(self._state_handler))
+
+    def _share_link(self, path: str) -> str:
+        """Create an organization (or, on consumer OneDrive, anyone) view link
+        for a file on one of this account's mounts. Blocking — the browser
+        calls it off-thread."""
+        from ..modules.microsoft365.files import OneDriveFiles
+        from .graph_helper import build_graph_client
+
+        graph = build_graph_client(self._window.get_application(), self._account)
+        return OneDriveFiles(graph).create_share_link(path) or ""
 
     # -- list helpers -----------------------------------------------------
     def _set_message(self, text: str) -> None:
@@ -177,7 +197,7 @@ class FilesView(Adw.Bin):
         if error or not res:
             if not self._libraries:  # keep any cached list on a refresh error
                 self._set_message(_("Couldn't load libraries: %s")
-                                  % (error or _("unknown error")))
+                                  % friendly_error(error or _("unknown error")))
             return False
         (drives, derr), (teams, terr) = res
         libs: list[dict] = []
@@ -192,8 +212,10 @@ class FilesView(Adw.Bin):
             if self._libraries:
                 return False  # keep cached render on a partial failure
             if is_scope_error(err) or "scope" in err.lower():
-                err = _("New permission needed. Open Preferences → Accounts and "
-                        "“Sign Out / Re-sign In” to grant access.")
+                err = _("New permission needed. Sign out and sign in again in "
+                        "Preferences → Accounts to grant access.")
+            else:
+                err = friendly_error(err)
             self._set_message(err)
             return False
         self._libraries = libs
@@ -215,6 +237,9 @@ class FilesView(Adw.Bin):
 
         drive = lib["drive"]
         row = Adw.ActionRow(title=esc(drive.name), activatable=True)
+        row.set_title_lines(1)
+        row.set_subtitle_lines(1)
+        row.set_tooltip_text(drive.name)
         row._lib = lib  # type: ignore[attr-defined]
         row.add_prefix(Gtk.Image.new_from_icon_name(lib["icon"]))
         self._rows[self._row_key(drive)] = [row, None]

@@ -41,6 +41,10 @@ class TestExpandDays(unittest.TestCase):
         self.assertEqual(expand_days(ev, *self.WINDOW),
                          ["2026-06-10", "2026-06-11", "2026-06-12"])
 
+    def test_timed_event_ending_at_midnight_stays_on_its_day(self):
+        ev = {"start": "2026-06-16T23:00:00", "end": "2026-06-17T00:00:00"}
+        self.assertEqual(expand_days(ev, *self.WINDOW), ["2026-06-16"])
+
     def test_year_long_event_clipped_to_window(self):
         ev = {"start": "2026-01-01", "end": "2026-12-31", "all_day": True}
         days = expand_days(ev, *self.WINDOW)

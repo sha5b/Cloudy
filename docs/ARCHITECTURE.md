@@ -29,14 +29,14 @@ class" module pattern.
             ┌───────────────────────────┴───────────────────────────┐
             │            Host (outside the sandbox)                  │
             │  sync/mount daemons: onedrive (abraunegg) · onedriver  │
-            │  · rclone     +     Nautilus extension (nautilus-python)│
+            │  · rclone (each mount in its own systemd user scope)   │
             └────────────────────────────────────────────────────────┘
 ```
 
-**Why the split?** FUSE mounts and host Nautilus extensions do not work cleanly
-from inside a Flatpak sandbox. The design runs the
-sync/mount daemons and the Nautilus extension **on the host** (as user systemd
-services / host extensions) and has the sandboxed UI talk to them over **D-Bus**.
+**Why the split?** FUSE mounts do not work cleanly from inside a Flatpak
+sandbox (a mount made there is invisible to the host file manager). The design
+runs the mount daemons **on the host** (`flatpak-spawn --host`), each in its own
+systemd user scope so it outlives the app.
 
 ## Process model
 
@@ -46,7 +46,6 @@ services / host extensions) and has the sandboxed UI talk to them over **D-Bus**
 | `onedrive` (abraunegg) | host user systemd unit | D (binary) | OneDrive/SharePoint via Graph |
 | `onedriver` | host user systemd unit | Go (binary) | OneDrive via Graph (FUSE on-demand) |
 | `rclone` (optional) | host | Go (binary) | OneDrive via Graph (VFS mount) |
-| Nautilus extension | host | Python (`nautilus-python`) | Cloudy D-Bus status service |
 
 ## Layers inside the app
 
@@ -70,8 +69,14 @@ services / host extensions) and has the sandboxed UI talk to them over **D-Bus**
   interfaces stabilize (see [MODULES.md](MODULES.md)).
 - **`secrets.py`** — libsecret wrapper (Secret Service portal inside Flatpak).
   Stores OAuth/MSAL token caches; never plaintext.
-- **`dbus_service.py`** — exports per-path sync status consumed by the Nautilus
-  extension; also the channel for "sync this folder / free up space" commands.
+- **`presence.py`** — publishes the user's Teams presence (Microsoft
+  work/school): a `setPresence` session (Available / Away after 5 minutes of
+  GNOME idle time, refreshed every 4 minutes, cleared on quit) and the manual
+  `setUserPreferredPresence` status behind the chat header's status picker.
+- **`mount_state.py`** — the one cached snapshot of what is mounted and alive;
+  nothing else reads the mount table.
+- **`theme_icon.py`** — keeps the system app icon on the logo variant that
+  matches the colour scheme (per-user copy in `$XDG_DATA_HOME/icons`).
 - **`auth/`** — `msal_graph.py` (MSAL device-code / PKCE for Microsoft Graph)
   and `google_oauth.py` (Google OAuth2 for Gmail). See [AUTH.md](AUTH.md).
 
@@ -104,7 +109,7 @@ ships its own **multi-tenant client ID** so there is **no manual app
 registration** — one click → browser → consent → done. Device-code is the
 headless fallback. See [AUTH.md](AUTH.md).
 
-## Files in Nautilus: the "network folder" model
+## Files in the file manager: the "network folder" model
 
 The user's mental model is a **mapped network drive**: pick a Teams/SharePoint
 library and it just **appears in Nautilus** (under *Other Locations / Network*
@@ -118,9 +123,8 @@ shell code:
 - So the flow is: **select a Teams library in Cloudy → we mount it → it
   appears in the file manager.** On-demand (network-drive-like) is the default
   for Teams/SharePoint; full local sync (abraunegg) is the opt-in alternative.
-- The `nautilus-python` extension adds only the **extras** on top of that mount:
-  sync-status emblems and right-click *Free up space / Copy share link / Sync
-  this folder*, driven by the app's D-Bus status service.
+- Extras (upload status, *Copy Share Link*) live in the in-app Files browser;
+  there is no file-manager extension.
 
 This keeps the heavy lifting in proven mount backends and limits our custom shell
 code to the value-add layer.

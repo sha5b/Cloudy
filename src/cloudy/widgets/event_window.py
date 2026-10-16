@@ -5,24 +5,27 @@
 Opening an event (from the Calendar grid, the agenda list, or the Dashboard)
 presents this **non-modal** window — the project convention for read/act
 surfaces — rather than swapping an inline pane. It fetches the event off-thread,
-shows the detail (time, location, organizer, the attendee response tracker, body)
-with Join/Open/RSVP, and Delete/Edit actions in the header.
+shows the detail (time, repeat, location, organizer, show-as/private/reminder,
+categories, attachments, the attendee response tracker, body) with Join/Open,
+RSVP (message / silent / whole series / propose a new time), and Edit /
+Delete-or-Cancel-meeting / Forward actions in the header.
 
-**Edit happens inline**: the ✏️ button toggles the detail pane into an edit
-form (subject, all-day, day, start/end time, location, removable attendees,
-description) with Save/Cancel in the header, then calls ``client.update_event``
-off-thread. ``on_changed`` is invoked after a successful RSVP, edit or delete so
+**Edit happens inline**: the ✏️ button swaps the detail pane for the shared
+``event_compose.EventForm`` with Save/Cancel in the header, then calls
+``client.update_event`` off-thread. For an occurrence of a recurring series
+the Edit and Delete actions ask Outlook's question — *this event* or *the
+whole series* (the series is edited through its master, loaded first).
+``on_changed`` is invoked after a successful RSVP, edit, delete or cancel so
 the opener can refresh.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from gettext import gettext as _
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gtk
 
-from .event_time import iso_to_local_naive, local_to_utc_iso, parse_hhmm
+from .event_time import local_to_utc_iso
 from .format import esc
 from .metrics import WIN_READ
 from .source_nav import friendly_error, invalidate_cached, run_async
@@ -42,10 +45,8 @@ class EventDetailWindow(Adw.Window):
         self._on_changed = on_changed
         self._event: dict = {}
         self._editing = False
-        # Edit-form widgets, built lazily on first Edit; kept so Save can read them.
-        self._form: dict = {}
-        self._attendee_emails: list[str] = []
-        self._attendee_types: dict[str, str] = {}  # email → required|optional|…
+        self._form = None          # the EventForm while editing
+        self._edit_target = ""     # id the Save PATCHes (occurrence or series)
 
         self._content = Adw.Bin(vexpand=True)
         self._content.set_child(self._spinner())
@@ -59,6 +60,10 @@ class EventDetailWindow(Adw.Window):
             icon_name="document-edit-symbolic", tooltip_text=_("Edit event"),
             sensitive=False)
         self._edit_btn.connect("clicked", self._on_edit_clicked)
+        self._forward_btn = Gtk.MenuButton(
+            icon_name="mail-forward-symbolic", tooltip_text=_("Forward invitation"),
+            visible=False)
+        self._forward_btn.set_popover(self._forward_popover())
         # -- edit-mode header buttons --
         self._cancel_btn = Gtk.Button(label=_("Cancel"))
         self._cancel_btn.connect("clicked", lambda _b: self._exit_edit())
@@ -71,6 +76,7 @@ class EventDetailWindow(Adw.Window):
         header.pack_start(self._cancel_btn)
         header.pack_end(self._delete_btn)
         header.pack_end(self._edit_btn)
+        header.pack_end(self._forward_btn)
         header.pack_end(self._save_btn)
         self._header = header
         self._set_mode(editing=False)
@@ -78,19 +84,44 @@ class EventDetailWindow(Adw.Window):
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
         toolbar.set_content(self._content)
-        self.set_content(toolbar)
+        # Feedback belongs on THIS window: the main window may be hidden
+        # (background mode) or behind it.
+        self._toasts = Adw.ToastOverlay(child=toolbar)
+        self.set_content(self._toasts)
+        # Like EditorWindow: keep the app alive while an inline edit is open
+        # (closing the main window with background mode off killed it).
+        app = window.get_application() if hasattr(window, "get_application") else None
+        if app is not None:
+            self.set_application(app)
+
+        # Escape closes the detail view; while editing inline it's ignored
+        # (there's no unsaved-changes guard on the inline form).
+        esc_keys = Gtk.ShortcutController()
+        esc_keys.add_shortcut(Gtk.Shortcut(
+            trigger=Gtk.ShortcutTrigger.parse_string("Escape"),
+            action=Gtk.CallbackAction.new(self._on_escape)))
+        self.add_controller(esc_keys)
 
         self._load()
 
+    def _on_escape(self, *_args) -> bool:
+        if self._editing:
+            return False
+        self.close()
+        return True
+
+    def _toast(self, message: str) -> None:
+        self._toasts.add_toast(Adw.Toast(title=message, use_markup=False))
+
+    def _client(self):
+        from .clients import build_account_client
+
+        return build_account_client(self._window.get_application(), self._account)
+
     # -- load -------------------------------------------------------------
     def _load(self) -> None:
-        def work():
-            from .clients import build_account_client
-
-            client = build_account_client(self._window.get_application(), self._account)
-            return client.get_event(self._eid)
-
-        run_async(work, self._on_loaded)
+        eid = self._eid
+        run_async(lambda: self._client().get_event(eid), self._on_loaded)
 
     def _on_loaded(self, event, error) -> bool:
         if error:
@@ -103,14 +134,15 @@ class EventDetailWindow(Adw.Window):
                     icon_name="dialog-error-symbolic",
                     title=_("This event is no longer on your calendar"),
                     description=esc(_(
-                        "It may have been cancelled — or declined: Outlook "
+                        "It may have been canceled — or declined: Outlook "
                         "removes declined invitations from your calendar. To "
                         "keep them (shown as “Declined”), turn on “Save "
                         "declined events” in Outlook’s calendar settings."))))
                 return False
             self._content.set_child(Adw.StatusPage(
                 icon_name="dialog-error-symbolic",
-                title=_("Couldn't open event"), description=esc(error)))
+                title=_("Couldn't open event"),
+                description=esc(friendly_error(error))))
             return False
         self._event = event
         if event.get("subject"):
@@ -119,288 +151,310 @@ class EventDetailWindow(Adw.Window):
         editable = not str(self._eid).startswith("group:")
         self._delete_btn.set_sensitive(editable)
         self._edit_btn.set_sensitive(editable)
+        self._delete_btn.set_tooltip_text(
+            _("Cancel meeting") if self._can_cancel() else _("Delete event"))
+        self._forward_btn.set_visible(bool(event.get("can_forward"))
+                                      and not event.get("cancelled"))
         return False
 
     def _render_detail(self) -> None:
         from .event_view import build_event_content
 
         self._set_mode(editing=False)
-        self._content.set_child(build_event_content(self._event, on_rsvp=self._on_rsvp))
+        self._content.set_child(build_event_content(
+            self._event, on_rsvp=self._on_rsvp,
+            on_attachment=self._open_attachment,
+            on_remove=self._do_delete))
 
     def _set_mode(self, *, editing: bool) -> None:
         """Swap the header between detail (Edit/Delete) and edit (Cancel/Save)."""
         self._editing = editing
         self._edit_btn.set_visible(not editing)
         self._delete_btn.set_visible(not editing)
+        if editing:
+            self._forward_btn.set_visible(False)
         self._cancel_btn.set_visible(editing)
         self._save_btn.set_visible(editing)
-        self.set_title(_("Edit event") if editing
+        self.set_title(_("Edit Event") if editing
                        else (self._event.get("subject") or _("Event")))
+
+    def _is_occurrence(self) -> bool:
+        ev = self._event
+        return bool(ev.get("series_id")) and not ev.get("series_master") \
+            and ev.get("series_id") != self._eid
+
+    def _can_cancel(self) -> bool:
+        return bool(self._event.get("can_cancel")) and not self._event.get("cancelled")
 
     # -- edit -------------------------------------------------------------
     def _on_edit_clicked(self, _btn) -> None:
+        if not self._is_occurrence():
+            mode = "series" if self._event.get("series_master") else "edit"
+            self._enter_edit(self._event, self._eid, mode)
+            return
+        self._ask_scope(_("Edit Recurring Event"),
+                        _("Change just this occurrence, or every event in the series?"),
+                        _("This Event"), _("Whole Series"),
+                        self._edit_scope_chosen)
+
+    def _ask_scope(self, heading, body, one_label, all_label, on_choice) -> None:
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("one", one_label)
+        dialog.add_response("all", all_label)
+        dialog.set_default_response("one")
+        dialog.connect("response", lambda _d, r: on_choice(r)
+                       if r in ("one", "all") else None)
+        dialog.present(self)
+
+    def _edit_scope_chosen(self, choice: str) -> None:
+        if choice == "one":
+            self._enter_edit(self._event, self._eid, "edit")
+            return
+        series_id = self._event.get("series_id", "")
+        self._content.set_child(self._spinner())
+        run_async(lambda: self._client().get_event(series_id),
+                  lambda master, err: self._on_master_loaded(series_id, master, err))
+
+    def _on_master_loaded(self, series_id, master, error) -> bool:
+        if error or not master:
+            self._toast(_("Couldn't open the series: %s") % friendly_error(error))
+            self._render_detail()
+            return False
+        self._enter_edit(master, series_id, "series")
+        return False
+
+    def _enter_edit(self, event: dict, target: str, mode: str) -> None:
+        from .event_compose import EventForm
+
+        ms = self._account.provider == "microsoft"
+        schedule_fn = None
+        if ms and not self._account.is_personal:
+            def schedule_fn(emails, start, end, interval):
+                return self._client().get_schedule(emails, start, end, interval)
+        self._edit_target = target
+        self._form = EventForm(
+            provider=self._account.provider, initial=event, mode=mode,
+            schedule_fn=schedule_fn, self_email=self._account.display_name)
         self._set_mode(editing=True)
-        self._content.set_child(self._build_edit_form(self._event))
+        if mode == "series":
+            self.set_title(_("Edit Series"))
+        self._content.set_child(Gtk.ScrolledWindow(
+            vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self._form))
 
     def _exit_edit(self) -> None:
-        self._form = {}
-        self._attendee_emails = []
-        self._attendee_types = {}
-        self._att_rows = []
+        self._form = None
+        self._edit_target = ""
         self._render_detail()
 
-    def _build_edit_form(self, ev: dict) -> Gtk.Widget:
-        group = Adw.PreferencesGroup()
-        subject = Adw.EntryRow(title=_("Title"))
-        subject.set_text(ev.get("subject", "") or "")
-        group.add(subject)
-
-        all_day = Adw.SwitchRow(title=_("All day"))
-        all_day.set_active(bool(ev.get("all_day")))
-        group.add(all_day)
-
-        start_dt = iso_to_local_naive(ev.get("start", ""))
-        end_dt = iso_to_local_naive(ev.get("end", ""))
-        # The form has a single day picker; preserve a multi-day span so editing
-        # the time/day of a multi-day event doesn't silently collapse it to one day.
-        self._edit_day_span = 0
-        if start_dt is not None and end_dt is not None:
-            self._edit_day_span = max(0, (end_dt.date() - start_dt.date()).days)
-        # Google all-day ends are normalized to the INCLUSIVE last day by
-        # google_client (Graph's stay exclusive). Save writes an exclusive
-        # end, so rebase the span — without this every untouched Save shrank
-        # a multi-day Google all-day event by one day.
-        if bool(ev.get("all_day")) and self._account.provider == "google":
-            self._edit_day_span += 1
-        start_time = Adw.EntryRow(title=_("Start (HH:MM)"))
-        start_time.set_text(start_dt.strftime("%H:%M") if start_dt else "09:00")
-        group.add(start_time)
-        end_time = Adw.EntryRow(title=_("End (HH:MM)"))
-        end_time.set_text(end_dt.strftime("%H:%M") if end_dt else "10:00")
-        group.add(end_time)
-
-        location = Adw.EntryRow(title=_("Location"))
-        location.set_text(ev.get("location", "") or "")
-        group.add(location)
-
-        def sync_timed(*_a):
-            timed = not all_day.get_active()
-            start_time.set_sensitive(timed)
-            end_time.set_sensitive(timed)
-        all_day.connect("notify::active", sync_timed)
-        sync_timed()
-
-        calendar = Gtk.Calendar()
-        if start_dt is not None:
-            calendar.select_day(GLib.DateTime.new_local(
-                start_dt.year, start_dt.month, start_dt.day,
-                start_dt.hour, start_dt.minute, 0))
-        cal_group = Adw.PreferencesGroup(title=_("Day"))
-        cal_group.add(calendar)
-
-        # Attendees: existing ones are removable rows; an entry adds more.
-        self._attendee_emails = [
-            a.get("email", "") for a in (ev.get("attendees") or [])
-            if isinstance(a, dict) and a.get("email")]
-        self._attendee_names = {
-            a.get("email", ""): a.get("name", "")
-            for a in (ev.get("attendees") or []) if isinstance(a, dict)}
-        # Each attendee's original type (required/optional/…) rides along on
-        # Save so an untouched list isn't clobbered to all-required server-side.
-        self._attendee_types = {
-            a.get("email", ""): a.get("type") or "required"
-            for a in (ev.get("attendees") or []) if isinstance(a, dict)}
-        att_group = Adw.PreferencesGroup(
-            title=_("Attendees"),
-            description=_("Removing an attendee re-sends the updated list."))
-        add_row = Adw.EntryRow(title=_("Add attendees (comma-separated)"))
-        att_group.add(add_row)
-        self._att_group = att_group
-        self._att_add_row = add_row
-        self._att_rows: list[Gtk.Widget] = []
-        self._rebuild_attendee_rows()
-
-        # Description: prefill only plain-text bodies. update_event omits an empty
-        # body (PATCH keeps the server's), so an HTML-bodied event stays intact
-        # unless the user types here — avoids dumping raw HTML into a text field.
-        body_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10,
-                                 bottom_margin=10, left_margin=12, right_margin=12)
-        body = ev.get("body", "") or ""
-        if body.strip() and not ev.get("body_html"):
-            body_view.get_buffer().set_text(body)
-        body_scroll = Gtk.ScrolledWindow(
-            vexpand=True, hexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
-            height_request=140, child=body_view)
-        body_scroll.add_css_class("card")
-        body_group = Adw.PreferencesGroup(title=_("Description"))
-        if ev.get("body_html"):
-            body_group.set_description(
-                _("Leave blank to keep the current description."))
-        body_group.add(body_scroll)
-
-        self._form = {
-            "subject": subject, "all_day": all_day, "start_time": start_time,
-            "end_time": end_time, "location": location, "calendar": calendar,
-            "body": body_view,
-        }
-
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
-                          margin_top=12, margin_bottom=12, margin_start=12,
-                          margin_end=12)
-        for w in (group, cal_group, att_group, body_group):
-            content.append(w)
-        return Gtk.ScrolledWindow(
-            vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=content)
-
-    def _rebuild_attendee_rows(self) -> None:
-        for row in self._att_rows:
-            self._att_group.remove(row)
-        self._att_rows = []
-        for email in self._attendee_emails:
-            name = self._attendee_names.get(email, "")
-            row = Adw.ActionRow(title=name or email,
-                                subtitle=email if name else "")
-            remove = Gtk.Button(icon_name="list-remove-symbolic",
-                                tooltip_text=_("Remove attendee"),
-                                valign=Gtk.Align.CENTER)
-            remove.add_css_class("flat")
-            remove.connect("clicked", lambda _b, e=email: self._remove_attendee(e))
-            row.add_suffix(remove)
-            self._att_group.add(row)
-            self._att_rows.append(row)
-
-    def _remove_attendee(self, email: str) -> None:
-        self._attendee_emails = [e for e in self._attendee_emails if e != email]
-        self._rebuild_attendee_rows()
-
     def _on_save_clicked(self, _btn) -> None:
-        f = self._form
-        subject = f["subject"].get_text().strip()
-        if not subject:
-            self._window.add_toast(_("Give the event a title."))
+        form = self._form
+        if form is None:  # form already torn down (save landed, reload in flight)
             return
-        gdate = f["calendar"].get_date()
-        day = datetime(gdate.get_year(), gdate.get_month(), gdate.get_day_of_month())
-        all_day = f["all_day"].get_active()
-        span = getattr(self, "_edit_day_span", 0)
-        if all_day:
-            # All-day end is exclusive (1 day past the last day); keep the span.
-            start, end = day, day + timedelta(days=max(span, 1))
-        else:
-            sh, sm = parse_hhmm(f["start_time"].get_text(), (9, 0))
-            eh, em = parse_hhmm(f["end_time"].get_text(), (10, 0))
-            start = day.replace(hour=sh, minute=sm)
-            end = (day + timedelta(days=span)).replace(hour=eh, minute=em)
-            if end <= start:
-                end = start + timedelta(hours=1)
-
-        # Desired attendee list = remaining rows + any newly typed addresses,
-        # as {"email", "type"} entries: emails already on the event keep their
-        # original type, new ones default to required.
-        types = self._attendee_types
-        attendees = [{"email": e, "type": types.get(e, "required")}
-                     for e in self._attendee_emails]
-        for a in self._att_add_row.get_text().split(","):
-            a = a.strip()
-            if a and a not in self._attendee_emails and not any(
-                    s["email"] == a for s in attendees):
-                attendees.append({"email": a, "type": types.get(a, "required")})
-
-        buf = f["body"].get_buffer()
-        body = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
-        location = f["location"].get_text().strip()
-
-        eid = self._eid
-        account = self._account
-        win = self._window
+        fields = form.collect()
+        if isinstance(fields, str):
+            self._toast(fields)
+            return
+        if getattr(form, "dropped_inline_images", False):
+            self._toast(_("Inline images can't go into an event description — "
+                          "attach them instead."))
+        removed = form.removed_attachments()
+        target = self._edit_target or self._eid
+        fields.pop("calendar_id", None)  # moving between calendars isn't offered
         self._save_btn.set_sensitive(False)
-        self._window.add_toast(_("Saving…"))
+        self._toast(_("Saving…"))
 
         def work():
-            from .clients import build_account_client
-
-            client = build_account_client(win.get_application(), account)
-            return client.update_event(
-                eid, subject=subject,
-                start_iso=local_to_utc_iso(start, all_day=all_day),
-                end_iso=local_to_utc_iso(end, all_day=all_day),
-                location=location, body=body, attendees=attendees, all_day=all_day)
+            client = self._client()
+            result = client.update_event(target, **fields)
+            for att_id in removed:
+                client.delete_event_attachment(target, att_id)
+            return result
 
         run_async(work, self._on_saved)
 
     def _on_saved(self, _result, error) -> bool:
         self._save_btn.set_sensitive(True)
         if error:
-            self._window.add_toast(_("Couldn't save event: %s") % friendly_error(error))
+            self._toast(_("Couldn't save event: %s") % friendly_error(error))
             return False
-        self._window.add_toast(_("Event saved."))
-        self._invalidate()
-        if self._on_changed is not None:
-            self._on_changed()
-        self._form = {}
-        self._load()  # reloads detail (also flips back to detail mode)
+        self._toast(_("Event saved."))
+        self._changed()
+        self._form = None
+        # Leave edit mode NOW: with Save still showing until the reload lands,
+        # a second click hit the emptied form (KeyError), repeatably so if the
+        # reload failed.
+        self._set_mode(editing=False)
+        self._load()  # reloads detail
         return False
 
     # -- actions ----------------------------------------------------------
-    def _on_rsvp(self, action: str) -> None:
-        self._window.add_toast(_("Sending response…"))
+    def _on_rsvp(self, action: str, *, comment: str = "", send: bool = True,
+                 series: bool = False, proposed=None) -> None:
+        self._toast(_("Sending response…"))
+        target = self._event.get("series_id") if series else self._eid
+        target = target or self._eid
+        extra = {}
+        if proposed is not None:
+            extra = {"proposed_start_iso": local_to_utc_iso(proposed[0], all_day=False),
+                     "proposed_end_iso": local_to_utc_iso(proposed[1], all_day=False)}
 
         def work():
-            from .clients import build_account_client
-
-            client = build_account_client(self._window.get_application(), self._account)
-            client.respond_event(self._eid, action)
+            self._client().respond_event(target, action, comment, send, **extra)
 
         run_async(work, self._rsvp_done)
 
     def _rsvp_done(self, _result, error) -> bool:
         if error:
-            self._window.add_toast(_("Couldn't send response: %s") % friendly_error(error))
+            self._toast(_("Couldn't send response: %s") % friendly_error(error))
             return False
-        self._window.add_toast(_("Response sent."))
-        self._invalidate()
+        self._toast(_("Response sent."))
         # The invite badge/banner lags behind an RSVP by design (slow sweep
         # cadence) — nudge the notifier to re-sweep this account now.
         notifier = getattr(self._window.get_application(), "notifier", None)
         if hasattr(notifier, "refresh_invites"):
             notifier.refresh_invites(self._account.id)
-        if self._on_changed is not None:
-            self._on_changed()
+        self._changed()
         self._load()  # refresh the detail (response state changed)
         return False
 
     def _on_delete_clicked(self, _btn) -> None:
-        dialog = Adw.AlertDialog(
-            heading=_("Delete event?"),
-            body=_("This removes the event from the calendar."))
+        if self._can_cancel():
+            self._ask_cancel()
+            return
+        occurrence = self._is_occurrence()
+        organizer_meeting = bool(self._event.get("is_organizer")) and bool(
+            self._event.get("attendees"))
+        body = (_("Guests will be told the meeting is canceled.")
+                if organizer_meeting else _("This removes the event from the calendar."))
+        dialog = Adw.AlertDialog(heading=_("Delete Event?"), body=body)
         dialog.add_response("cancel", _("Cancel"))
-        dialog.add_response("delete", _("Delete"))
-        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.connect("response",
-                       lambda _d, r: self._do_delete() if r == "delete" else None)
+        if occurrence:
+            dialog.add_response("one", _("This Event"))
+            dialog.add_response("all", _("All Events in the Series"))
+            dialog.set_response_appearance("all", Adw.ResponseAppearance.DESTRUCTIVE)
+        else:
+            dialog.add_response("one", _("Delete"))
+        dialog.set_response_appearance("one", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", self._on_delete_response)
         dialog.present(self)
 
-    def _do_delete(self) -> None:
-        self._window.add_toast(_("Deleting…"))
+    def _on_delete_response(self, _dialog, response: str) -> None:
+        if response == "one":
+            self._do_delete()
+        elif response == "all":
+            self._do_delete(self._event.get("series_id") or self._eid)
 
-        def work():
-            from .clients import build_account_client
+    def _ask_cancel(self) -> None:
+        """Organizer of a meeting: cancel it with an optional message to the
+        attendees (Graph ``/cancel``) — Outlook's "Cancel meeting"."""
+        dialog = Adw.AlertDialog(
+            heading=_("Cancel Meeting?"),
+            body=_("Attendees are sent a cancellation and the meeting is "
+                   "removed from your calendar."))
+        message = Gtk.Entry(placeholder_text=_("Message to attendees (optional)"))
+        dialog.set_extra_child(message)
+        dialog.add_response("keep", _("Keep Meeting"))
+        dialog.add_response("one", _("Cancel This Meeting")
+                            if not self._is_occurrence() else _("Cancel This Occurrence"))
+        if self._is_occurrence():
+            dialog.add_response("all", _("Cancel the Series"))
+            dialog.set_response_appearance("all", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("one", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", lambda _d, r: self._do_cancel(
+            r, message.get_text().strip()))
+        dialog.present(self)
 
-            client = build_account_client(self._window.get_application(), self._account)
-            client.delete_event(self._eid)
+    def _do_cancel(self, response: str, comment: str) -> None:
+        if response not in ("one", "all"):
+            return
+        target = (self._event.get("series_id") or self._eid) if response == "all" \
+            else self._eid
+        self._toast(_("Canceling meeting…"))
+        run_async(lambda: self._client().cancel_event(target, comment), self._deleted)
 
-        run_async(work, self._deleted)
+    def _do_delete(self, target: str | None = None) -> None:
+        self._toast(_("Deleting…"))
+        target = target or self._eid
+        run_async(lambda: self._client().delete_event(target), self._deleted)
 
     def _deleted(self, _result, error) -> bool:
         if error:
-            self._window.add_toast(_("Couldn't delete event: %s") % friendly_error(error))
+            self._toast(_("Couldn't delete event: %s") % friendly_error(error))
             return False
         self._window.add_toast(_("Event deleted."))
+        self._changed()
+        self.close()
+        return False
+
+    # -- forward (Microsoft) ------------------------------------------------
+    def _forward_popover(self) -> Gtk.Popover:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      margin_top=8, margin_bottom=8, margin_start=8, margin_end=8,
+                      width_request=300)
+        to = Gtk.Entry(placeholder_text=_("To (comma-separated)"))
+        note = Gtk.Entry(placeholder_text=_("Message (optional)"))
+        send = Gtk.Button(label=_("Forward"), halign=Gtk.Align.END)
+        send.add_css_class("suggested-action")
+        box.append(to)
+        box.append(note)
+        box.append(send)
+        pop = Gtk.Popover(child=box)
+
+        def on_send(_b):
+            from .event_compose import split_addresses
+
+            recipients = split_addresses(to.get_text())
+            if not recipients:
+                self._toast(_("Add someone to forward to."))
+                return
+            comment = note.get_text().strip()
+            pop.popdown()
+            to.set_text("")
+            note.set_text("")
+            eid = self._eid
+            run_async(lambda: self._client().forward_event(eid, recipients, comment),
+                      self._forwarded)
+
+        send.connect("clicked", on_send)
+        return pop
+
+    def _forwarded(self, _result, error) -> bool:
+        self._toast(_("Couldn't forward: %s") % friendly_error(error) if error
+                    else _("Invitation forwarded."))
+        return False
+
+    # -- attachments --------------------------------------------------------
+    def _open_attachment(self, att: dict) -> None:
+        if not att.get("id"):
+            return
+        name = att.get("name") or _("attachment")
+        self._toast(_("Opening %s…") % name)
+        eid = self._eid
+        run_async(lambda: self._client().fetch_event_attachment(eid, att["id"]),
+                  lambda data, err: self._on_attachment(att, data, err))
+
+    def _on_attachment(self, att: dict, data, error) -> bool:
+        name = att.get("name") or _("attachment")
+        if error or not data:
+            self._toast(_("Couldn't open attachment: %s")
+                        % (friendly_error(error) if error else _("no data")))
+            return False
+        if (att.get("content_type") or "").lower().startswith("image"):
+            from .media_window import ImageWindow
+
+            ImageWindow(self, data, name).present()
+            return False
+        from .attachments import save_bytes_dialog
+
+        save_bytes_dialog(self, data, name, lambda err: self._toast(
+            _("Couldn't save: %s") % friendly_error(err) if err else _("Saved")))
+        return False
+
+    def _changed(self) -> None:
         self._invalidate()
         if self._on_changed is not None:
             self._on_changed()
-        self.close()
-        return False
 
     def _invalidate(self) -> None:
         # Every opener (Calendar tab, Dashboard, notifications) may hold a

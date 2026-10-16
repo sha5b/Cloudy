@@ -56,6 +56,21 @@ class EditorWindow(Adw.Window):
         self._toast = Adw.ToastOverlay(child=self._toolbar)
         self.set_content(self._toast)
 
+        # Ctrl+Enter = the primary action (Send / Save), as in every mail
+        # client. Capture phase so a focused text view can't swallow it.
+        keys = Gtk.ShortcutController(scope=Gtk.ShortcutScope.MANAGED)
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.add_shortcut(Gtk.Shortcut(
+            trigger=Gtk.ShortcutTrigger.parse_string("<Control>Return|<Control>KP_Enter"),
+            action=Gtk.CallbackAction.new(self._on_primary_shortcut)))
+        self.add_controller(keys)
+
+    def _on_primary_shortcut(self, *_args) -> bool:
+        if not (self.primary_btn.get_sensitive() and self.primary_btn.get_visible()):
+            return False
+        self.primary_btn.activate()  # same path as a click (incl. its guards)
+        return True
+
     # -- API for subclasses ----------------------------------------------
     def add_secondary(self, label: str, on_click) -> Gtk.Button:
         """Add a secondary header action beside the primary one (e.g. the
@@ -69,7 +84,7 @@ class EditorWindow(Adw.Window):
         self._toolbar.set_content(widget)
 
     def toast(self, message: str) -> None:
-        self._toast.add_toast(Adw.Toast(title=message))
+        self._toast.add_toast(Adw.Toast(title=message, use_markup=False))
 
     def on_primary(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError

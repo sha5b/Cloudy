@@ -84,6 +84,8 @@ def capabilities_of(obj) -> list[str]:
         caps.append("mail")
     if isinstance(obj, CalendarCapability):
         caps.append("calendar")
+    if isinstance(obj, ContactsCapability):
+        caps.append("contacts")
     if isinstance(obj, ChatCapability):
         caps.append("chat")
     if isinstance(obj, TeamsCapability):
@@ -120,6 +122,16 @@ class CalendarCapability(ABC):
 
     @abstractmethod
     def list_events(self, calendar_id: str, start, end) -> list:
+        ...
+
+
+class ContactsCapability(ABC):
+    """The address book (Outlook contacts + contact folders / Google
+    contacts + contact groups). The Contacts view talks to the per-account
+    REST client; shapes are documented in ``core.contacts``."""
+
+    @abstractmethod
+    def list_contacts(self) -> list:
         ...
 
 

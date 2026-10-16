@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
   <id>io.github.sha5b.Cloudy</id>
 
   <name>Cloudy</name>
-  <summary>OneDrive, SharePoint and unified mail and calendar</summary>
+  <summary>Microsoft 365 and Google in one place</summary>
 
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
@@ -36,7 +36,7 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
       <li>A month calendar and agenda with event create, edit, delete and RSVP</li>
       <li>Chat for Teams chats (work/school) and Google Chat (Workspace) — 1:1, group and meeting threads with images, reactions, mentions and live updates</li>
       <li>A dashboard aggregating upcoming events, recent mail and recent file changes across every account</li>
-      <li>Desktop integration: system mail and calendar handler, new-mail notifications, and file-manager status</li>
+      <li>Desktop integration: system mail and calendar handler, notifications, and drives in the GNOME Files sidebar</li>
       <li>Tokens stored securely in the system keyring — never in plain text</li>
     </ul>
   </description>
@@ -44,6 +44,16 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
   <launchable type="desktop-id">io.github.sha5b.Cloudy.desktop</launchable>
 
   <content_rating type="oars-1.1" />
+
+  <!-- Adaptive layout: works from phone width (360px) up. -->
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
 
   <url type="homepage">https://github.com/sha5b/Cloudy</url>
   <url type="bugtracker">https://github.com/sha5b/Cloudy/issues</url>

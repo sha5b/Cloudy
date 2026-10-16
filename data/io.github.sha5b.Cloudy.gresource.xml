@@ -7,5 +7,29 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
   <gresource prefix="/io/github/sha5b/Cloudy">
     <file preprocess="xml-stripblanks">ui/window.ui</file>
     <file>style.css</file>
+    <!-- App-specific symbolic icons (tab switcher). -->
+    <file alias="icons/scalable/actions/cloudy-board-symbolic.svg" preprocess="xml-stripblanks">icons/symbolic/cloudy-board-symbolic.svg</file>
+    <file alias="icons/scalable/actions/cloudy-chat-symbolic.svg" preprocess="xml-stripblanks">icons/symbolic/cloudy-chat-symbolic.svg</file>
+    <!-- Both logo variants (GTK adds <prefix>/icons to the app's icon theme);
+         core/theme_icon.py copies the matching set over the user-level
+         app icon when the colour scheme changes. -->
+    <file alias="icons/scalable/apps/io.github.sha5b.Cloudy-on-light.svg">icons/on-light/io.github.sha5b.Cloudy.svg</file>
+    <file alias="icons/scalable/apps/io.github.sha5b.Cloudy-on-dark.svg">icons/hicolor/scalable/apps/io.github.sha5b.Cloudy.svg</file>
+    <file alias="icons/16x16/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/16.png</file>
+    <file alias="icons/16x16/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/16x16/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/24x24/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/24.png</file>
+    <file alias="icons/24x24/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/24x24/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/32x32/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/32.png</file>
+    <file alias="icons/32x32/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/32x32/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/48x48/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/48.png</file>
+    <file alias="icons/48x48/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/48x48/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/64x64/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/64.png</file>
+    <file alias="icons/64x64/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/64x64/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/128x128/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/128.png</file>
+    <file alias="icons/128x128/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/128x128/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/256x256/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/256.png</file>
+    <file alias="icons/256x256/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/256x256/apps/io.github.sha5b.Cloudy.png</file>
+    <file alias="icons/512x512/apps/io.github.sha5b.Cloudy-on-light.png">icons/on-light/512.png</file>
+    <file alias="icons/512x512/apps/io.github.sha5b.Cloudy-on-dark.png">icons/hicolor/512x512/apps/io.github.sha5b.Cloudy.png</file>
   </gresource>
 </gresources>

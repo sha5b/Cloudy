@@ -50,11 +50,10 @@ Requires:       hicolor-icon-theme
 # Optional capabilities — the app degrades gracefully without them.
 # rclone: file mounts (also self-provisioned rootlessly at runtime if absent).
 # webkitgtk6.0: rich HTML mail rendering. evolution-data-server: EDS calendar
-# mirror. nautilus-python: the file-manager emblems/menu extension.
+# mirror.
 Recommends:     rclone
 Recommends:     webkitgtk6.0
 Suggests:       evolution-data-server
-Suggests:       nautilus-python
 
 %description
 Cloudy is a GNOME-native super-app that makes Microsoft 365 (OneDrive,
@@ -112,7 +111,6 @@ meson test -C %{_vpath_builddir} --print-errorlogs
 %if "%{?ms_client_id}%{?google_client_id}%{?google_client_secret}" != ""
 %{_datadir}/glib-2.0/schemas/90_%{appid}.gschema.override
 %endif
-%{_datadir}/nautilus-python/extensions/cloudy_nautilus.py
 %{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
 %{_datadir}/icons/hicolor/symbolic/apps/%{appid}-symbolic.svg
 %{_datadir}/icons/hicolor/*/apps/%{appid}.png

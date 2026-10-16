@@ -203,20 +203,9 @@ sudo dnf install rclone              # optional, VFS mount
 # onedriver: see https://github.com/jstaf/onedriver (COPR / build from source)
 ```
 
-The Nautilus extension also lives on the host, but is now **installed
-automatically** (needs `nautilus-python` present — `sudo dnf install
-nautilus-python`):
-
-- **RPM:** packaged to `/usr/share/nautilus-python/extensions/`; `dnf remove`
-  deletes it.
-- **Flatpak:** the app copies the bundled extension to
-  `~/.local/share/nautilus-python/extensions/` on first run (the sandbox can't
-  write it at build time). `flatpak uninstall` can't remove it — the purge
-  script (`scripts/uninstall-cloudy.sh --purge`) does.
-- **Dev (`make`):** `make install-nautilus` / `make uninstall-nautilus`.
-
-Run `nautilus -q` once after first install so Nautilus loads it. It adds an
-**Unmount (Cloudy)** item when you right-click inside a mounted library.
+Mounted drives appear in the file-manager sidebar through a plain GTK
+bookmark; there is no file-manager extension. (Older releases shipped a
+Nautilus extension; the app deletes a leftover per-user copy on startup.)
 
 ## Troubleshooting
 
@@ -224,5 +213,3 @@ Run `nautilus -q` once after first install so Nautilus loads it. It adds an
   installed schemas, or run via Flatpak.
 - **Blueprint errors** → confirm `blueprint-compiler` ≥ 0.12 or let the wrap
   fetch it.
-- **Nautilus extension not loading** → clear `__pycache__`, run `nautilus -q`,
-  confirm `nautilus-python` 4.x is installed.

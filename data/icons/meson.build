@@ -15,7 +15,7 @@ install_data(
 
 # Raster sizes for environments that prefer PNGs (taskbars, some shells, and
 # Flathub's icon validation). Rendered from the scalable SVG.
-foreach size : ['48', '64', '128', '256', '512']
+foreach size : ['16', '24', '32', '48', '64', '128', '256', '512']
   png_dir = 'hicolor' / '@0@x@0@'.format(size) / 'apps'
   install_data(
     png_dir / '@0@.png'.format(application_id),

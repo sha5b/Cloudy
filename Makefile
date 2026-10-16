@@ -24,7 +24,6 @@ RUFF        := $(if $(call have_venv,ruff),$(VENV_BIN)/ruff,ruff)
 # Meson shells out to ninja by name, so the venv's bin must be on PATH for it.
 MESON_ENV   := PATH="$(VENV_BIN):$$PATH"
 
-NAUTILUS_EXT_DIR := $(HOME)/.local/share/nautilus-python/extensions
 
 # RPM build tree (self-contained under _build/, no ~/rpmbuild needed).
 RPM_TOP     := $(CURDIR)/_build/rpm
@@ -43,8 +42,8 @@ FLATPAK_BUNDLE := $(RELEASE_DIR)/$(APP_ID).flatpak
 LOAD_ENV    := set -a; [ -f .env ] && . ./.env; set +a;
 
 .PHONY: all bootstrap venv setup build install run clean distclean ruff \
-        flatpak flatpak-run flatpak-test lint test test-unit install-nautilus \
-        uninstall-nautilus rpm srpm dist-tarball release flatpak-bundle
+        flatpak flatpak-run flatpak-test lint test test-unit \
+        rpm srpm dist-tarball release flatpak-bundle
 
 all: build
 
@@ -189,27 +188,14 @@ release: rpm flatpak-bundle
 	@echo "  RPM:     sudo dnf install ./$(RELEASE_DIR)/cloudy-*.rpm"
 	@echo "  Flatpak: flatpak install --user ./$(FLATPAK_BUNDLE)"
 
-## Install the host-side Nautilus extension (runs outside the sandbox)
-install-nautilus:
-	mkdir -p "$(NAUTILUS_EXT_DIR)"
-	cp nautilus-extension/cloudy_nautilus.py "$(NAUTILUS_EXT_DIR)/"
-	-nautilus -q
-	@echo "Installed. Nautilus will reload the extension on next start."
-
-## Remove the host-side Nautilus extension
-uninstall-nautilus:
-	rm -f "$(NAUTILUS_EXT_DIR)/cloudy_nautilus.py"
-	rm -rf "$(NAUTILUS_EXT_DIR)/__pycache__"
-	-nautilus -q
-
 ## Lint the Python sources
 lint:
-	$(PYTHON) -m py_compile $$(find src nautilus-extension -name '*.py')
+	$(PYTHON) -m py_compile $$(find src -name '*.py')
 
 ## Static checks beyond syntax (unused/undefined/shadowed names, unused locals).
 ## Config lives in pyproject.toml; needs `make venv` (or ruff on PATH).
 ruff:
-	$(RUFF) check src nautilus-extension tests scripts
+	$(RUFF) check src tests scripts
 
 ## Remove build artifacts
 clean:

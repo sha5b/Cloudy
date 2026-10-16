@@ -116,11 +116,16 @@ class MemoryCache:
     def flush(self) -> None:
         """Write JSON-serializable entries to disk atomically (best-effort).
         Skips values that don't serialize (e.g. lists holding Drive objects)."""
-        with self._lock:
-            dirty = self._dirty
-            items = list(self._store.items())
-        if self._path is None or not dirty:
+        if self._path is None:
             return
+        with self._lock:
+            if not self._dirty:
+                return
+            items = list(self._store.items())
+            # Clear the flag WITH the snapshot: a set() landing while we write
+            # re-marks it dirty and is flushed next time. (Clearing it after
+            # the write lost that change until some later set.)
+            self._dirty = False
         snapshot: dict[str, object] = {}
         for key, (_ts, value) in items:
             try:
@@ -135,6 +140,6 @@ class MemoryCache:
             tmp.replace(self._path)
             with self._lock:
                 self._last_flush = time.time()
-                self._dirty = False
         except Exception:  # noqa: BLE001 - a cache that can't persist still works
-            pass
+            with self._lock:
+                self._dirty = True  # retry on the next flush

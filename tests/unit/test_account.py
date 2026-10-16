@@ -58,3 +58,24 @@ class TestAccount(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNewIdNeverReused(unittest.TestCase):
+    """Removing an account and adding one must not recycle its id — cached
+    mail and notifier baselines are keyed by it."""
+
+    def test_removed_id_is_not_handed_out_again(self):
+        from cloudy.core.account_registry import Account, AccountRegistry
+
+        import threading
+
+        reg = AccountRegistry.__new__(AccountRegistry)
+        reg._lock = threading.RLock()
+        reg._accounts = {}
+        first = reg.new_id("microsoft")
+        reg._accounts[first] = Account(id=first, provider="microsoft",
+                                       display_name="a", module_id="microsoft365")
+        del reg._accounts[first]
+        ids = {reg.new_id("microsoft") for _ in range(50)}
+        self.assertNotIn(first, ids)
+        self.assertTrue(all(i.startswith("microsoft-") for i in ids))

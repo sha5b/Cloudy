@@ -64,6 +64,31 @@ class TestPersistentCache(unittest.TestCase):
         self.assertEqual(value[0]["subject"], "Hi")
         self.assertFalse(fresh)  # disk entries load stale → force revalidation
 
+    def test_set_during_write_stays_dirty(self):
+        c = MemoryCache(ttl=90, path=self.path)
+        c.set("a:1", [1])  # first set flushes at once…
+        c.set("a:1", [1])  # …the next is throttled: pending (dirty)
+        real = Path.write_text
+
+        def racing_write(path_self, text, *args, **kwargs):
+            c._store["a:2"] = (time.time(), [2])  # a set() mid-write
+            c._dirty = True
+            return real(path_self, text, *args, **kwargs)
+
+        from unittest import mock
+        with mock.patch.object(Path, "write_text", racing_write):
+            c.flush()
+        self.assertTrue(c._dirty)  # the mid-write change is still pending
+        c.flush()
+        self.assertIn("a:2", json.loads(self.path.read_text()))
+
+    def test_failed_write_stays_dirty(self):
+        blocker = Path(self.dir) / "file"
+        blocker.write_text("x")
+        c = MemoryCache(ttl=90, path=blocker / "cache.json")  # parent is a file
+        c.set("a:1", [1])  # flush attempt fails (parent is a file)
+        self.assertTrue(c._dirty)
+
     def test_non_serializable_values_are_skipped(self):
         class Drive:  # not JSON-serializable
             pass

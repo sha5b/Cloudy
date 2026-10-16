@@ -10,18 +10,24 @@ import html
 import urllib.error
 import urllib.parse
 import urllib.request
+from gettext import gettext as _
 
 from .graph_http import BASE_URL, GraphError, _split_id, _StripAuthOnRedirect
 
+from ...core.mailtools import (
+    DEFAULT_SORT,
+    graph_list_query,
+    header_value,
+    parse_list_unsubscribe,
+)
 from ...core.auth.msal_graph import (
     SCOPES_GROUPS,
     SCOPES_MAIL,
     SCOPES_MAIL_SHARED,
-    SCOPES_PEOPLE,
 )
 
 
-def _ical_dt(dt) -> str:
+def _ical_dt(dt, all_day: bool = False) -> str:
     """Graph start/end value → iCal basic format (UTC gets a ``Z``).
 
     Accepts BOTH shapes an eventMessage exposes: the expanded event's
@@ -38,8 +44,25 @@ def _ical_dt(dt) -> str:
     val = (raw or "")[:19]
     if not val:
         return ""
+    if all_day:
+        # An all-day invite is a DATE, not an instant: emitting the expanded
+        # event's UTC midnight as ``…T000000Z`` showed it on the PREVIOUS day
+        # for anyone west of UTC once converted to local time.
+        return val[:10].replace("-", "")
     compact = val.replace("-", "").replace(":", "")
     return compact + ("Z" if utc else "")
+
+
+def display_addr(name: str, addr: str) -> str:
+    """``Name <addr>`` for an editable recipient field — the display name
+    quoted when it holds list separators/specials, but NOT RFC 2047-encoded
+    (``email.utils.formataddr`` turns "Zoë" into ``=?utf-8?b?…?=``)."""
+    name = (name or "").strip()
+    if not name or name.lower() == (addr or "").lower():
+        return addr
+    if any(ch in name for ch in ',;:<>@"()[]\\'):
+        name = '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
+    return f"{name} <{addr}>"
 
 
 class GraphMailMixin:
@@ -98,21 +121,62 @@ class GraphMailMixin:
     # How deep to walk nested mail folders (Inbox / Projects / 2026 / …).
     _MAX_FOLDER_DEPTH = 4
 
+    # Locale-independent well-known folder aliases the Mail view keys on: the
+    # Graph id is opaque and the display name is localized ("Posteingang").
+    # Drafts reopens into the composer; Deleted Items / Junk get "Restore";
+    # system folders can't be renamed/deleted.
+    _WELL_KNOWN = ("inbox", "drafts", "sentitems", "deleteditems",
+                   "junkemail", "archive", "outbox")
+
     def _mail_folders(self, base: str, scopes) -> list[dict]:
+        from concurrent.futures import ThreadPoolExecutor
+
         folders = self._folder_tree(base, scopes)
-        # Tag Inbox and Drafts via the locale-independent well-known aliases
-        # (the Graph id is opaque and the name is localized, e.g. "Posteingang").
-        # Drafts lets the Mail view open a draft back into the composer.
-        for alias in ("inbox", "drafts"):
+
+        def resolve(alias):
             try:
-                wk_id = self._get(f"{base}/{alias}?$select=id", scopes).get("id")
+                return alias, self._get(f"{base}/{alias}?$select=id",
+                                        scopes).get("id")
             except GraphError:
-                continue
-            for f in folders:
-                if f["id"] == wk_id:
-                    f["well_known"] = alias
-                    break
+                return alias, None  # e.g. no Archive folder provisioned yet
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = dict(pool.map(resolve, self._WELL_KNOWN))
+        by_id = {wk_id: alias for alias, wk_id in ids.items() if wk_id}
+        for f in folders:
+            alias = by_id.get(f["id"])
+            if alias:
+                f["well_known"] = alias
         return folders
+
+    # -- folder management (create / rename / delete) ---------------------
+    @staticmethod
+    def _folder_scope(folder_id: str):
+        """(api base, raw folder id, scopes) for a personal/shared folder id."""
+        if folder_id.startswith("shared:"):
+            _, address, raw = _split_id(folder_id, 3)
+            return f"/users/{address}", raw, SCOPES_MAIL_SHARED
+        return "/me", folder_id, SCOPES_MAIL
+
+    def create_folder(self, name: str, parent_id: str | None = None) -> dict:
+        """Create a mail folder (top-level, or under ``parent_id``)."""
+        if parent_id:
+            base, raw, scopes = self._folder_scope(parent_id)
+            path = f"{base}/mailFolders/{raw}/childFolders"
+        else:
+            base, scopes = "/me", SCOPES_MAIL
+            path = f"{base}/mailFolders"
+        data = self._post(path, {"displayName": name}, scopes)
+        return {"id": data.get("id", ""), "name": data.get("displayName", name)}
+
+    def rename_folder(self, folder_id: str, name: str) -> None:
+        base, raw, scopes = self._folder_scope(folder_id)
+        self._patch(f"{base}/mailFolders/{raw}", {"displayName": name}, scopes)
+
+    def delete_folder(self, folder_id: str) -> None:
+        """Delete a folder — Exchange moves it (and its mail) to Deleted Items."""
+        base, raw, scopes = self._folder_scope(folder_id)
+        self._delete(f"{base}/mailFolders/{raw}", scopes)
 
     def _folder_tree(self, base: str, scopes, *, prefix: str = "",
                      depth: int = 0, url: str | None = None) -> list[dict]:
@@ -143,9 +207,26 @@ class GraphMailMixin:
     def list_messages(self, folder_id: str = "inbox", *, limit: int = 25) -> list[dict]:
         return self.list_messages_page(folder_id, limit=limit)[0]
 
+    # Server-side list filters (the Mail view's All / Unread / Flagged /
+    # Attachments switch). Graph requires the $orderby property to lead the
+    # $filter, hence the always-true receivedDateTime clause in front.
+    _LIST_FILTERS = {
+        "unread": "isRead eq false",
+        "flagged": "flag/flagStatus eq 'flagged'",
+        "attachments": "hasAttachments eq true",
+        # Focused Inbox: Exchange's own classification of each message.
+        "focused": "inferenceClassification eq 'focused'",
+        "other": "inferenceClassification eq 'other'",
+    }
+
     def list_messages_page(self, folder_id: str = "inbox", *, limit: int = 25,
-                           page_token: str | None = None, query: str = ""):
-        """Return ``(messages, next_token)`` for a mail folder page."""
+                           page_token: str | None = None, query: str = "",
+                           filter_kind: str = "", sort: str = ""):
+        """Return ``(messages, next_token)`` for a mail folder page.
+        ``filter_kind`` is ``""``/``unread``/``flagged``/``attachments``/
+        ``focused``/``other``; ``sort`` a ``core.mailtools.GRAPH_SORTS`` key
+        (date / date_asc / from / subject / importance). A page token is the
+        full nextLink, so later pages keep the first page's order."""
         if folder_id.startswith("group:"):
             return self._list_group_threads(
                 folder_id.split(":", 1)[1], limit, page_token)
@@ -153,34 +234,59 @@ class GraphMailMixin:
             _, address, fid = _split_id(folder_id, 3)
             return self._list_folder_messages(
                 f"/users/{address}", fid, limit, id_prefix=f"shared:{address}:",
-                scopes=SCOPES_MAIL_SHARED, url=page_token, query=query)
+                scopes=SCOPES_MAIL_SHARED, url=page_token, query=query,
+                filter_kind=filter_kind, sort=sort)
         return self._list_folder_messages("/me", folder_id, limit, url=page_token,
-                                          query=query)
+                                          query=query, filter_kind=filter_kind,
+                                          sort=sort)
+
+    _LIST_SELECT = ("subject,from,receivedDateTime,bodyPreview,isRead,importance,"
+                    "flag,hasAttachments,categories,conversationId,"
+                    "inferenceClassification")
 
     def _list_folder_messages(self, scope_base: str, folder_id: str, limit: int,
                               *, id_prefix: str = "", scopes=SCOPES_MAIL,
-                              url: str | None = None, query: str = ""):
+                              url: str | None = None, query: str = "",
+                              filter_kind: str = "", sort: str = ""):
         # A page_token is a full @odata.nextLink (absolute URL); otherwise build
         # page 1. Keep $/commas literal (Graph-friendly); only values with spaces
         # (the orderby direction, the search string) need encoding — a raw space
         # makes urllib reject the URL.
         if url is None:
-            select = "subject,from,receivedDateTime,bodyPreview,isRead,importance,flag"
+            select = self._LIST_SELECT
             if query:
                 # $search ranks by relevance and cannot be combined with
-                # $orderby; the KQL value must be double-quoted and encoded.
-                search = urllib.parse.quote(f'"{query}"')
+                # $orderby (nor $filter); the KQL value must be double-quoted
+                # and encoded. Property restrictions (from:, subject:,
+                # hasattachments:true, received>=…) work inside the quotes.
+                # An embedded '"' would end the KQL phrase early (Graph 400);
+                # backslash-escape it inside the quoted value.
+                kql = query
+                if filter_kind == "attachments":
+                    kql = f"{kql} hasattachments:true"
+                kql = kql.replace("\\", "\\\\").replace('"', '\\"')
+                search = urllib.parse.quote(f'"{kql}"')
                 url = (
                     f"{scope_base}/mailFolders/{folder_id}/messages"
                     f"?$top={limit}&$select={select}&$search={search}"
                 )
             else:
-                orderby = urllib.parse.quote("receivedDateTime desc")
-                url = (
-                    f"{scope_base}/mailFolders/{folder_id}/messages"
-                    f"?$top={limit}&$select={select}&$orderby={orderby}"
-                )
-        data = self._get(url, scopes)
+                url = self._sorted_list_url(scope_base, folder_id, limit,
+                                            sort, filter_kind)
+        try:
+            data = self._get(url, scopes)
+        except GraphError as exc:
+            # A non-date sort combined with a filter can be refused by
+            # Exchange ("restriction or sort order is too complex"): fall back
+            # to the newest-first listing rather than an empty folder.
+            if (not query and url and not url.startswith("http")
+                    and sort not in ("", DEFAULT_SORT)
+                    and str(exc).startswith("Graph 400")):
+                url = self._sorted_list_url(scope_base, folder_id, limit,
+                                            DEFAULT_SORT, filter_kind)
+                data = self._get(url, scopes)
+            else:
+                raise
         out = []
         for m in data.get("value", []):
             if not m.get("id"):
@@ -188,20 +294,47 @@ class GraphMailMixin:
             row = self._message_row(m)
             row["id"] = f"{id_prefix}{m['id']}"
             out.append(row)
+        if query and filter_kind in ("unread", "flagged"):
+            # $search can't carry these, so narrow the result page locally.
+            key = "is_read" if filter_kind == "unread" else "starred"
+            want = filter_kind == "flagged"
+            out = [r for r in out if bool(r.get(key)) == want]
+        elif query and filter_kind in ("focused", "other"):
+            out = [r for r in out if r.get("focused") == filter_kind]
         return out, data.get("@odata.nextLink")
+
+    def _sorted_list_url(self, scope_base: str, folder_id: str, limit: int,
+                         sort: str, filter_kind: str) -> str:
+        """Page-1 URL of a folder listing in ``sort`` order, narrowed by the
+        list filter. Graph wants the $orderby property to lead the $filter,
+        hence ``graph_list_query``'s always-true lead clause."""
+        params = graph_list_query(sort or DEFAULT_SORT,
+                                  self._LIST_FILTERS.get(filter_kind, ""))
+        url = (f"{scope_base}/mailFolders/{folder_id}/messages"
+               f"?$top={limit}&$select={self._LIST_SELECT}"
+               f"&$orderby={urllib.parse.quote(params['$orderby'], safe='/,')}")
+        if "$filter" in params:
+            url += f"&$filter={urllib.parse.quote(params['$filter'])}"
+        return url
 
     @staticmethod
     def _message_row(m: dict) -> dict:
         sender = m.get("from", {}).get("emailAddress", {}) if m.get("from") else {}
         return {
             "id": m.get("id", ""),
-            "subject": html.unescape(m.get("subject", "(no subject)")),
+            # `or`, not a .get default: Graph sends "subject": null, and
+            # html.unescape(None) raised — losing the whole page.
+            "subject": html.unescape(m.get("subject") or "(no subject)"),
             "from": html.unescape(sender.get("name") or sender.get("address", "")),
             "received": m.get("receivedDateTime", ""),
-            "preview": html.unescape(m.get("bodyPreview", "")),
+            "preview": html.unescape(m.get("bodyPreview") or ""),
             "is_read": m.get("isRead", True),
             "important": m.get("importance") == "high",
             "starred": (m.get("flag") or {}).get("flagStatus") == "flagged",
+            "has_attachments": bool(m.get("hasAttachments")),
+            "categories": [c for c in (m.get("categories") or []) if c],
+            "conversation_id": m.get("conversationId") or "",
+            "focused": m.get("inferenceClassification") or "",
             # Derived-type marker: meeting invites/updates/cancellations come
             # back as microsoft.graph.eventMessage* — even under $select the
             # OData type annotation is present for derived types, so the list
@@ -224,7 +357,7 @@ class GraphMailMixin:
                 "subject": html.unescape(t.get("topic", "") or "(no subject)"),
                 "from": html.unescape(senders[-1] if senders else ""),
                 "received": t.get("lastDeliveredDateTime", ""),
-                "preview": html.unescape(t.get("preview", "")),
+                "preview": html.unescape(t.get("preview") or ""),
                 "is_read": True,  # group conversations have no per-user read state
                 "important": False,
                 "starred": False,
@@ -275,7 +408,9 @@ class GraphMailMixin:
         data = self._get(
             f"{scope_base}/messages/{raw_id}"
             f"?$select=subject,from,toRecipients,ccRecipients,bccRecipients,"
-            f"receivedDateTime,body,bodyPreview,hasAttachments",
+            f"replyTo,receivedDateTime,body,bodyPreview,hasAttachments,"
+            f"isRead,flag,importance,categories,conversationId,"
+            f"inferenceClassification,internetMessageHeaders",
             scopes,
         )
         sender = (data.get("from") or {}).get("emailAddress", {})
@@ -291,14 +426,20 @@ class GraphMailMixin:
         else:
             from_disp = sname or saddr
         def _addrs(recipients) -> str:
-            return ", ".join(
-                r.get("emailAddress", {}).get("address", "")
-                for r in (recipients or [])
-            )
+            # "Name <addr>" (quoted as needed) so a reply-all prefill keeps
+            # display names; getaddresses() splits it back.
+            out = []
+            for r in recipients or []:
+                ea = r.get("emailAddress") or {}
+                addr = (ea.get("address") or "").strip()
+                if addr:
+                    out.append(display_addr(ea.get("name") or "", addr))
+            return ", ".join(out)
 
         to = _addrs(data.get("toRecipients"))
         cc = _addrs(data.get("ccRecipients"))
         bcc = _addrs(data.get("bccRecipients"))
+        reply_to = _addrs(data.get("replyTo"))
         body = data.get("body") or {}
         content = body.get("content", "")
         # meetingMessageType can't be $select-ed on the base /messages endpoint
@@ -315,12 +456,18 @@ class GraphMailMixin:
         return {
             **({"invite": invite} if invite else {}),
             "id": message_id,
-            "subject": html.unescape(data.get("subject", "(no subject)")),
+            "subject": html.unescape(data.get("subject") or "(no subject)"),
             "from": html.unescape(from_disp),
             "to": html.unescape(to),
             "cc": html.unescape(cc),
             "bcc": html.unescape(bcc),
+            "reply_to": html.unescape(reply_to),
             "received": data.get("receivedDateTime", ""),
+            "is_read": data.get("isRead", True),
+            "starred": (data.get("flag") or {}).get("flagStatus") == "flagged",
+            "important": data.get("importance") == "high",
+            "categories": [c for c in (data.get("categories") or []) if c],
+            "conversation_id": data.get("conversationId") or "",
             "body": content,
             "body_html": body.get("contentType") == "html",
             # Inline (cid:) images so the reader can render them as data URIs
@@ -334,8 +481,15 @@ class GraphMailMixin:
                 scope_base, raw_id, data.get("hasAttachments"), scopes),
             # Server-rendered text preview — used as a fallback when the body is
             # empty (e.g. meeting acceptance/decline notifications carry no body).
-            "preview": html.unescape(data.get("bodyPreview", "")),
+            "preview": html.unescape(data.get("bodyPreview") or ""),
             "meeting_response": meeting_response,
+            "focused": data.get("inferenceClassification") or "",
+            # RFC 2369/8058 unsubscribe links (the reader's Unsubscribe).
+            "unsubscribe": parse_list_unsubscribe(
+                header_value(data.get("internetMessageHeaders"),
+                             "List-Unsubscribe"),
+                header_value(data.get("internetMessageHeaders"),
+                             "List-Unsubscribe-Post")),
         }
 
     def _meeting_invite(self, raw_id: str) -> dict | None:
@@ -367,14 +521,15 @@ class GraphMailMixin:
         end = event.get("end") or data.get("endDateTime")
         location = ((data.get("location") or {}).get("displayName")
                     or (event.get("location") or {}).get("displayName") or "")
+        all_day = bool(event.get("isAllDay") or data.get("isAllDay"))
         return {
             "method": method,
             "status": "CANCELLED" if method == "CANCEL" else "",
             "summary": html.unescape(event.get("subject")
                                      or data.get("subject", "") or ""),
-            "dtstart": _ical_dt(start),
-            "dtend": _ical_dt(end),
-            "all_day": bool(event.get("isAllDay") or data.get("isAllDay")),
+            "dtstart": _ical_dt(start, all_day),
+            "dtend": _ical_dt(end, all_day),
+            "all_day": all_day,
             "location": html.unescape(location),
             "organizer_email": organizer.get("address", ""),
             "uid": event.get("iCalUId", ""),
@@ -401,30 +556,87 @@ class GraphMailMixin:
             return []
         out = []
         for a in data.get("value", []):
-            if a.get("id"):
-                out.append({
-                    "id": a["id"],
-                    "name": a.get("name") or "attachment",
-                    "content_type": a.get("contentType", "") or "",
-                    "size": a.get("size", 0) or 0,
-                })
+            if not a.get("id"):
+                continue
+            name = a.get("name") or "attachment"
+            ctype = a.get("contentType", "") or ""
+            kind = (a.get("@odata.type") or "").lower()
+            if kind.endswith("itemattachment"):
+                # An attached e-mail/event (Outlook "attach item"): $value
+                # returns its MIME, so it opens/saves as an .eml.
+                ctype = "message/rfc822"
+                if not name.lower().endswith(".eml"):
+                    name = f"{name}.eml"
+            elif kind.endswith("referenceattachment"):
+                continue  # a OneDrive link, not bytes — nothing to download
+            out.append({
+                "id": a["id"],
+                "name": name,
+                "content_type": ctype,
+                "size": a.get("size", 0) or 0,
+            })
         return out
+
+    def _get_raw(self, path: str, scopes, what: str) -> bytes:
+        """GET raw bytes (``$value`` endpoints), dropping the bearer token
+        on a cross-host redirect to pre-authenticated storage. ``what`` is
+        the (translated) sentence raised on an HTTP failure."""
+        token = self._token_provider(scopes)
+        if not token:
+            raise GraphError("not signed in (no token for the requested scopes)")
+        opener = urllib.request.build_opener(_StripAuthOnRedirect())
+        req = urllib.request.Request(f"{BASE_URL}{path}",
+                                     headers={"Authorization": f"Bearer {token}"})
+        try:
+            with opener.open(req, timeout=120) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            raise GraphError(f"{exc.code}: {what}") from exc
 
     def fetch_mail_attachment(self, message_id: str, attachment_id: str) -> bytes:
         """Download one mail attachment's bytes (for opening/saving)."""
         scope_base, raw_id, scopes = self._message_scope(message_id)
-        token = self._token_provider(scopes)
-        if not token:
-            raise GraphError("not signed in (no token for the requested scopes)")
-        url = (f"{BASE_URL}{scope_base}/messages/{raw_id}"
-               f"/attachments/{attachment_id}/$value")
-        opener = urllib.request.build_opener(_StripAuthOnRedirect())
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        try:
-            with opener.open(req, timeout=60) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            raise GraphError(f"{exc.code}: couldn't fetch attachment") from exc
+        return self._get_raw(f"{scope_base}/messages/{raw_id}"
+                             f"/attachments/{attachment_id}/$value",
+                             scopes, _("Couldn't fetch the attachment."))
+
+    def fetch_message_mime(self, message_id: str) -> bytes:
+        """The whole message as RFC 822 MIME (``Save as .eml``)."""
+        if message_id.startswith("group:"):
+            raise GraphError(_("Group conversations can't be exported."))
+        scope_base, raw_id, scopes = self._message_scope(message_id)
+        return self._get_raw(f"{scope_base}/messages/{raw_id}/$value",
+                             scopes, _("Couldn't fetch the message."))
+
+    def get_conversation(self, message_id: str, conversation_id: str = "",
+                         *, limit: int = 50) -> list[dict]:
+        """Every message of ``message_id``'s conversation across the mailbox
+        (Inbox, Sent, Archive…), oldest first, as list rows — the reader's
+        thread view. ``conversation_id`` saves a lookup when already known."""
+        if message_id.startswith("group:"):
+            return []
+        base, raw_id, scopes = self._message_scope(message_id)
+        prefix = message_id[:-len(raw_id)] if message_id.endswith(raw_id) else ""
+        if not conversation_id:
+            conversation_id = self._get(
+                f"{base}/messages/{raw_id}?$select=conversationId",
+                scopes).get("conversationId") or ""
+        if not conversation_id:
+            return []
+        # Graph rejects conversationId $filter combined with $orderby
+        # (InefficientFilter), so sort locally.
+        flt = urllib.parse.quote(
+            "conversationId eq '%s'" % conversation_id.replace("'", "''"))
+        data = self._get(f"{base}/messages?$filter={flt}&$top={limit}"
+                         f"&$select={self._LIST_SELECT}", scopes)
+        out = []
+        for m in data.get("value", []):
+            if m.get("id"):
+                row = self._message_row(m)
+                row["id"] = f"{prefix}{m['id']}"
+                out.append(row)
+        out.sort(key=lambda r: r.get("received", ""))
+        return out
 
     def _inline_images(self, scope_base: str, raw_id: str, content: str,
                        scopes) -> list[dict]:
@@ -467,31 +679,68 @@ class GraphMailMixin:
         base, raw_id, scopes = self._message_scope(message_id)
         self._patch(f"{base}/messages/{raw_id}", {"isRead": read}, scopes)
 
-    def delete_message(self, message_id: str) -> None:
-        """Move a message to Deleted Items (Graph DELETE is recoverable)."""
+    def delete_message(self, message_id: str, *, permanent: bool = False) -> str:
+        """Move a message to Deleted Items and return its NEW id (a Graph
+        move re-keys the item; the id is what an Undo moves back).
+
+        ``permanent`` (deleting from Deleted Items, like Outlook) issues a
+        DELETE instead — Exchange then keeps it in Recoverable Items."""
         if message_id.startswith("group:"):
-            raise GraphError("Group conversations can't be deleted from here.")
+            raise GraphError(_("Group conversations can't be deleted from here."))
         base, raw_id, scopes = self._message_scope(message_id)
-        self._delete(f"{base}/messages/{raw_id}", scopes)
+        if permanent:
+            self._delete(f"{base}/messages/{raw_id}", scopes)
+            return ""
+        return self._move_raw(message_id, "deleteditems")
 
     def move_message(self, message_id: str, folder_id: str, *,
-                     from_folder: str | None = None) -> None:
-        """Move a message to another folder (Graph ``move`` action). The
-        destination may carry the ``shared:`` prefix like the folder list does;
+                     from_folder: str | None = None) -> str:
+        """Move a message to another folder (Graph ``move`` action) and return
+        its new id. The destination may carry the ``shared:`` prefix like the
+        folder list does, or be a well-known alias (``inbox``, ``archive``…);
         ``from_folder`` is accepted for API parity with the Gmail client."""
         if message_id.startswith("group:"):
-            raise GraphError("Group conversations can't be moved.")
-        base, raw_id, scopes = self._message_scope(message_id)
+            raise GraphError(_("Group conversations can't be moved."))
         dest = folder_id
         if dest.startswith("shared:"):
             dest = _split_id(dest, 3)[2]
-        self._post(f"{base}/messages/{raw_id}/move",
-                   {"destinationId": dest}, scopes)
+        return self._move_raw(message_id, dest)
+
+    def _move_raw(self, message_id: str, dest: str) -> str:
+        base, raw_id, scopes = self._message_scope(message_id)
+        moved = self._post(f"{base}/messages/{raw_id}/move",
+                           {"destinationId": dest}, scopes) or {}
+        new_raw = moved.get("id") or raw_id
+        prefix = message_id[:-len(raw_id)] if message_id.endswith(raw_id) else ""
+        return f"{prefix}{new_raw}"
+
+    def archive_message(self, message_id: str) -> str:
+        """Outlook's Archive: move to the well-known Archive folder."""
+        if message_id.startswith("group:"):
+            raise GraphError(_("Group conversations can't be archived."))
+        return self._move_raw(message_id, "archive")
+
+    def set_junk(self, message_id: str, junk: bool = True) -> str:
+        """Junk → the Junk Email folder; Not junk → back to the Inbox."""
+        if message_id.startswith("group:"):
+            raise GraphError(_("Group conversations can't be moved."))
+        return self._move_raw(message_id, "junkemail" if junk else "inbox")
+
+    def set_categories(self, message_id: str, categories) -> None:
+        """Replace a message's Outlook categories (colour labels). The
+        mailbox's master category list (colours) needs MailboxSettings.Read,
+        which isn't requested — any name works; Outlook shows unknown ones
+        uncoloured until added to the master list."""
+        if message_id.startswith("group:"):
+            raise GraphError(_("Group conversations can't be categorized."))
+        base, raw_id, scopes = self._message_scope(message_id)
+        self._patch(f"{base}/messages/{raw_id}",
+                    {"categories": [c for c in categories if c]}, scopes)
 
     def set_flag(self, message_id: str, flagged: bool = True) -> None:
         """Flag/unflag a message for follow-up (Outlook's red flag)."""
         if message_id.startswith("group:"):
-            raise GraphError("Group conversations can't be flagged.")
+            raise GraphError(_("Group conversations can't be flagged."))
         base, raw_id, scopes = self._message_scope(message_id)
         status = "flagged" if flagged else "notFlagged"
         self._patch(f"{base}/messages/{raw_id}",
@@ -542,7 +791,7 @@ class GraphMailMixin:
             {"AttachmentItem": item}, scopes)
         url = sess.get("uploadUrl")
         if not url:
-            raise GraphError("upload session came back without an uploadUrl")
+            raise GraphError(_("The upload couldn't start: the server returned no upload URL."))
         for off in range(0, len(data), self._UPLOAD_CHUNK):
             self._put_chunk(url, data[off:off + self._UPLOAD_CHUNK],
                             off, len(data))
@@ -579,10 +828,38 @@ class GraphMailMixin:
             out.append(obj)
         return out
 
+    # PidTagDeferredSendTime: Exchange holds a message carrying it in the
+    # Outbox and delivers it at that (UTC) time — Outlook's "Schedule send".
+    _DEFERRED_SEND_PROP = "SystemTime 0x3FEF"
+
+    def _message_fields(self, *, to=None, cc=None, bcc=None, subject=None,
+                        importance=None, read_receipt: bool = False,
+                        send_at: str | None = None) -> dict:
+        """Writeable message properties for a send/draft/PATCH. ``None``
+        leaves a property alone; an EMPTY recipient list is sent as ``[]``
+        so clearing Cc on a reply-all really clears it."""
+        out: dict = {}
+        if to is not None:
+            out["toRecipients"] = self._recipients(to)
+        if cc is not None:
+            out["ccRecipients"] = self._recipients(cc)
+        if bcc is not None:
+            out["bccRecipients"] = self._recipients(bcc)
+        if subject is not None:
+            out["subject"] = subject
+        if importance:
+            out["importance"] = importance
+        if read_receipt:
+            out["isReadReceiptRequested"] = True
+        if send_at:
+            out["singleValueExtendedProperties"] = [
+                {"id": self._DEFERRED_SEND_PROP, "value": send_at}]
+        return out
+
     def send_mail(self, *, to, subject: str, body: str, source: str = "me",
                   address: str | None = None, cc=None, bcc=None, html: bool = False,
                   attachments=None, importance: str | None = None,
-                  read_receipt: bool = False) -> None:
+                  read_receipt: bool = False, send_at: str | None = None) -> None:
         """Send a new message *as the current source*.
 
         ``source='me'`` sends from the signed-in user (``/me/sendMail``);
@@ -592,20 +869,14 @@ class GraphMailMixin:
         messages (group replies go through :meth:`reply_mail`). ``attachments``
         are ``[{name, content_type, data, inline?, content_id?}]``; ``importance``
         is ``"low" | "normal" | "high"``. ``read_receipt`` asks the recipient's
-        client for a read notification (Graph ``isReadReceiptRequested``)."""
+        client for a read notification (Graph ``isReadReceiptRequested``).
+        ``send_at`` (UTC ISO ``…Z``) schedules delivery (deferred send)."""
         message = {
-            "subject": subject,
             "body": {"contentType": "HTML" if html else "Text", "content": body},
-            "toRecipients": self._recipients(to),
+            **self._message_fields(to=to, cc=cc or None, bcc=bcc or None,
+                                   subject=subject, importance=importance,
+                                   read_receipt=read_receipt, send_at=send_at),
         }
-        if cc:
-            message["ccRecipients"] = self._recipients(cc)
-        if bcc:
-            message["bccRecipients"] = self._recipients(bcc)
-        if importance:
-            message["importance"] = importance
-        if read_receipt:
-            message["isReadReceiptRequested"] = True
         if source == "shared" and address:
             base, scopes = f"/users/{address}", SCOPES_MAIL_SHARED
         else:
@@ -623,47 +894,112 @@ class GraphMailMixin:
         self._post(f"{base}/sendMail",
                    {"message": message, "saveToSentItems": True}, scopes)
 
+    @staticmethod
+    def _draft_base(draft_id: str, source: str = "me",
+                    address: str | None = None):
+        """(api base, raw draft id, scopes) — a resumed shared-mailbox draft's
+        UI id carries the ``shared:<addr>:`` routing prefix Graph rejects."""
+        if draft_id and draft_id.startswith("shared:"):
+            _, addr, raw = _split_id(draft_id, 3)
+            return f"/users/{addr}", raw, SCOPES_MAIL_SHARED
+        if source == "shared" and address:
+            return f"/users/{address}", draft_id, SCOPES_MAIL_SHARED
+        return "/me", draft_id, SCOPES_MAIL
+
     def save_draft(self, *, to, subject: str, body: str, cc=None, bcc=None,
                    html: bool = False, attachments=None, source: str = "me",
-                   address: str | None = None,
-                   draft_id: str | None = None) -> dict:
+                   address: str | None = None, draft_id: str | None = None,
+                   importance: str | None = None,
+                   send_at: str | None = None) -> dict:
         """Save an unfinished message into Drafts (POST creates a draft, unlike
         ``sendMail``) so it can be resumed here or in Outlook. Passing the id
         of an already-open draft PATCHes that draft in place instead of
-        POSTing a duplicate copy on every save."""
+        POSTing a duplicate copy on every save, and SYNCS its attachments to
+        ``attachments`` (adds new ones, drops removed ones) — re-saving used to
+        re-attach every file again. Returns ``{"id": …}`` (UI id form)."""
         message = {
-            "subject": subject,
             "body": {"contentType": "HTML" if html else "Text", "content": body},
-            "toRecipients": self._recipients(to),
+            **self._message_fields(to=to, cc=cc or [], bcc=bcc or [],
+                                   subject=subject, importance=importance,
+                                   send_at=send_at),
         }
-        if cc:
-            message["ccRecipients"] = self._recipients(cc)
-        if bcc:
-            message["bccRecipients"] = self._recipients(bcc)
-        if source == "shared" and address:
-            base, scopes = f"/users/{address}", SCOPES_MAIL_SHARED
-        else:
-            base, scopes = "/me", SCOPES_MAIL
+        base, raw_id, scopes = self._draft_base(draft_id or "", source, address)
         if draft_id:
-            # Re-saving a resumed draft updates it in place; newly attached
-            # files are added to that same draft (small inline, big via session).
-            self._patch(f"{base}/messages/{draft_id}", message, scopes)
-            small, big = self._split_attachments(attachments)
-            for obj in self._build_attachments(small):
-                self._post(f"{base}/messages/{draft_id}/attachments",
-                           obj, scopes)
-            for a in big:
-                self._upload_attachment(base, draft_id, a, scopes)
+            self._patch(f"{base}/messages/{raw_id}", message, scopes)
+            self._sync_draft_attachments(base, raw_id, attachments, scopes)
             return {"id": draft_id}
-        return self._draft_with_attachments(base, message, attachments, scopes)
+        if not cc:
+            message.pop("ccRecipients", None)
+        if not bcc:
+            message.pop("bccRecipients", None)
+        draft = self._draft_with_attachments(base, message, attachments, scopes)
+        prefix = f"shared:{address}:" if base.startswith("/users/") else ""
+        return {**draft, "id": f"{prefix}{draft.get('id', '')}"}
+
+    def _sync_draft_attachments(self, base: str, did: str, attachments,
+                                scopes) -> None:
+        """Make the draft's attachments match ``attachments``: keep the ones
+        already there (matched by name + inline flag — inline images carry a
+        content-hash name from the composer), upload the missing ones, delete
+        the ones the user removed."""
+        existing = self._get_all(
+            f"{base}/messages/{did}/attachments?$select=id,name,isInline",
+            scopes)
+        have: dict = {}
+        for a in existing:
+            key = (a.get("name") or "", bool(a.get("isInline")))
+            have.setdefault(key, []).append(a)
+        missing = []
+        for a in attachments or []:
+            key = (a.get("name") or "attachment", bool(a.get("inline")))
+            if have.get(key):
+                have[key].pop(0)  # already on the draft
+            else:
+                missing.append(a)
+        for stale in have.values():
+            for a in stale:
+                if a.get("id"):
+                    self._delete(f"{base}/messages/{did}/attachments/{a['id']}",
+                                 scopes)
+        self._add_attachments(base, did, missing, scopes)
+
+    def _add_attachments(self, base: str, did: str, attachments, scopes) -> None:
+        """Attach files to an existing draft: small ones as single POSTs
+        (each well under Graph's 4 MB request cap), big ones via upload
+        sessions."""
+        for a in attachments or []:
+            cost = (len(a.get("data") or b"") * 4) // 3
+            if cost <= self._INLINE_ATTACH_BUDGET:
+                self._post(f"{base}/messages/{did}/attachments",
+                           self._build_attachments([a])[0], scopes)
+            else:
+                self._upload_attachment(base, did, a, scopes)
+
+    def delete_draft(self, draft_id: str) -> None:
+        """Discard a draft (an autosave the user threw away)."""
+        base, raw_id, scopes = self._draft_base(draft_id)
+        self._delete(f"{base}/messages/{raw_id}", scopes)
+
+    def send_draft(self, draft_id: str) -> None:
+        """Send an existing draft as-is (keeps its thread linkage, original
+        attachments and inline images)."""
+        base, raw_id, scopes = self._draft_base(draft_id)
+        self._post(f"{base}/messages/{raw_id}/send", None, scopes)
 
     def reply_mail(self, message_id: str, body: str, *, reply_all: bool = False,
                    html: bool = False, attachments=None,
-                   read_receipt: bool = False) -> None:
+                   read_receipt: bool = False, to=None, cc=None, bcc=None,
+                   subject: str | None = None, importance: str | None = None,
+                   send_at: str | None = None) -> None:
         """Reply to a message, keeping it on its thread.
 
         Personal/shared messages use Graph's ``reply``/``replyAll`` action; a
-        group conversation thread is answered with a new post on the thread."""
+        group conversation thread is answered with a new post on the thread.
+        ``to``/``cc``/``bcc``/``subject`` carry the composer's (possibly
+        edited) fields: when given, the reply goes through
+        ``createReply[All]`` → PATCH → send so the edits are honoured (the
+        plain action only knows the original recipients) while Exchange still
+        builds the quoted conversation from the ``comment``."""
         comment = {"contentType": "HTML" if html else "Text", "content": body}
         if message_id.startswith("group:"):
             _, gid, tid = _split_id(message_id, 3)
@@ -675,20 +1011,24 @@ class GraphMailMixin:
             return
         base, raw_id, scopes = self._message_scope(message_id)
         action = "replyAll" if reply_all else "reply"
+        edited = any(v is not None for v in (to, cc, bcc, subject)) or send_at
         _small, big = self._split_attachments(attachments)
-        if big:
-            self._reply_via_draft(base, raw_id, action, body, html=html,
-                                  attachments=attachments,
-                                  read_receipt=read_receipt, scopes=scopes)
+        if big or edited:
+            create = "createReplyAll" if reply_all else "createReply"
+            fields = self._message_fields(
+                to=to, cc=cc, bcc=bcc, subject=subject, importance=importance,
+                read_receipt=read_receipt, send_at=send_at)
+            self._respond_via_draft(base, raw_id, create,
+                                    {"comment": self._comment_html(body, html)},
+                                    fields, attachments, scopes)
             return
         # Send the new text as the action's "comment": Exchange builds the
         # reply draft itself and keeps the quoted conversation underneath.
         # Setting message.body instead REPLACES that draft body — which is why
         # replies used to arrive with no conversation history at all.
         payload: dict = {"comment": self._comment_html(body, html)}
-        msg = {}
-        if read_receipt:
-            msg["isReadReceiptRequested"] = True
+        msg = self._message_fields(importance=importance,
+                                   read_receipt=read_receipt)
         if attachments:
             msg["attachments"] = self._build_attachments(attachments)
         if msg:
@@ -703,63 +1043,59 @@ class GraphMailMixin:
             return body
         return html.escape(body).replace("\n", "<br>")
 
-    def _reply_via_draft(self, base: str, raw_id: str, action: str, body: str,
-                         *, html: bool, attachments, read_receipt: bool,
-                         scopes) -> None:
-        """Reply with attachments too big to inline: let Exchange build the
-        reply draft (createReply keeps the quoted original + recipients),
-        prepend the new text, stream the big files up, then send."""
-        create = "createReplyAll" if action == "replyAll" else "createReply"
-        draft = self._post(f"{base}/messages/{raw_id}/{create}", None, scopes)
+    def _respond_via_draft(self, base: str, raw_id: str, create: str,
+                           create_body: dict, fields: dict, attachments,
+                           scopes) -> None:
+        """Reply/forward through a draft: ``create`` (createReply /
+        createReplyAll / createForward) lets Exchange build the draft with the
+        quoted original folded under the ``comment``; then the composer's
+        edits (recipients, subject, importance, read receipt, schedule) are
+        PATCHed on, attachments of any size added, and the draft sent. A
+        failure after the draft exists deletes it so no orphan reply is left
+        behind in Drafts."""
+        draft = self._post(f"{base}/messages/{raw_id}/{create}",
+                           create_body, scopes)
         did = draft["id"]
-        quoted = (draft.get("body") or {}).get("content", "")
-        patch: dict = {"body": {
-            "contentType": "HTML",
-            "content": f"<div>{self._comment_html(body, html)}</div>{quoted}",
-        }}
-        if read_receipt:
-            patch["isReadReceiptRequested"] = True
-        self._patch(f"{base}/messages/{did}", patch, scopes)
-        small, big = self._split_attachments(attachments)
-        for obj in self._build_attachments(small):
-            self._post(f"{base}/messages/{did}/attachments", obj, scopes)
-        for a in big:
-            self._upload_attachment(base, did, a, scopes)
-        self._post(f"{base}/messages/{did}/send", None, scopes)
+        try:
+            if fields:
+                self._patch(f"{base}/messages/{did}", fields, scopes)
+            self._add_attachments(base, did, attachments, scopes)
+            self._post(f"{base}/messages/{did}/send", None, scopes)
+        except Exception:
+            try:
+                self._delete(f"{base}/messages/{did}", scopes)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+            raise
 
     def forward_mail(self, message_id: str, to, comment: str = "", *,
-                     html: bool = False, cc=None, attachments=None) -> None:
+                     html: bool = False, cc=None, bcc=None, attachments=None,
+                     subject: str | None = None, importance: str | None = None,
+                     read_receipt: bool = False,
+                     send_at: str | None = None) -> None:
         """Forward through Graph's native action: Exchange rebuilds the
         message itself, keeping the original HTML body, inline (cid:) images
         and every original attachment — the old client-built forward flattened
         the body to plain text and dropped inline images. ``attachments`` are
-        *extra* files the user added while forwarding."""
+        *extra* files the user added while forwarding. An edited subject, Bcc,
+        importance, read receipt, schedule or large files go through
+        ``createForward`` → PATCH → send instead (the bare action can't carry
+        them)."""
         if message_id.startswith("group:"):
-            raise GraphError("Group conversations can't be forwarded.")
+            raise GraphError(_("Group conversations can't be forwarded."))
         base, raw_id, scopes = self._message_scope(message_id)
         _small, big = self._split_attachments(attachments)
-        if big:
-            # Same draft dance as large-attachment replies: createForward
-            # keeps the original content, then stream the new files up.
-            draft = self._post(f"{base}/messages/{raw_id}/createForward",
-                               None, scopes)
-            did = draft["id"]
-            quoted = (draft.get("body") or {}).get("content", "")
-            patch: dict = {
-                "body": {"contentType": "HTML",
-                         "content": f"<div>{self._comment_html(comment, html)}"
-                                    f"</div>{quoted}"},
-                "toRecipients": self._recipients(to),
-            }
-            if cc:
-                patch["ccRecipients"] = self._recipients(cc)
-            self._patch(f"{base}/messages/{did}", patch, scopes)
-            small, big2 = self._split_attachments(attachments)
-            for obj in self._build_attachments(small):
-                self._post(f"{base}/messages/{did}/attachments", obj, scopes)
-            for a in big2:
-                self._upload_attachment(base, did, a, scopes)
-            self._post(f"{base}/messages/{did}/send", None, scopes)
+        if big or bcc or subject is not None or read_receipt or send_at \
+                or (importance and importance != "normal"):
+            fields = self._message_fields(
+                cc=cc or None, bcc=bcc or None, subject=subject,
+                importance=importance, read_receipt=read_receipt,
+                send_at=send_at)
+            self._respond_via_draft(
+                base, raw_id, "createForward",
+                {"comment": self._comment_html(comment, html),
+                 "toRecipients": self._recipients(to)},
+                fields, attachments, scopes)
             return
         payload: dict = {
             "toRecipients": self._recipients(to),
@@ -773,42 +1109,3 @@ class GraphMailMixin:
         if msg:
             payload["message"] = msg
         self._post(f"{base}/messages/{raw_id}/forward", payload, scopes)
-
-    # -- Contacts ---------------------------------------------------------
-    def list_contacts(self, *, limit: int = 200) -> list[dict]:
-        """People for To-field autocomplete as ``[{name, email}]``.
-
-        Primary source is the **People API** (``/me/people``) — relevance-ranked
-        colleagues + frequent contacts, including the org directory — because the
-        personal ``/me/contacts`` folder is empty for most business accounts. We
-        merge the personal contacts in too. Each source is best-effort so a
-        missing scope on one doesn't wipe out the other."""
-        out: list[dict] = []
-        seen: set[str] = set()
-
-        def add(name: str, addr: str) -> None:
-            key = (addr or "").lower()
-            if addr and key not in seen:
-                seen.add(key)
-                out.append({"name": name or addr, "email": addr})
-
-        try:
-            for p in self._get_all(
-                    f"/me/people?$select=displayName,scoredEmailAddresses&$top={limit}",
-                    SCOPES_PEOPLE):
-                name = p.get("displayName", "")
-                for ea in p.get("scoredEmailAddresses", []) or []:
-                    add(name, ea.get("address"))
-        except GraphError:
-            pass  # People.Read not granted yet (account predates the scope)
-
-        try:
-            for c in self._get_all(
-                    f"/me/contacts?$select=displayName,emailAddresses&$top={limit}",
-                    SCOPES_MAIL):
-                name = c.get("displayName", "")
-                for ea in c.get("emailAddresses", []) or []:
-                    add(name or ea.get("name", ""), ea.get("address"))
-        except GraphError:
-            pass
-        return out

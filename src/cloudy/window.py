@@ -5,25 +5,62 @@
 import threading
 from gettext import gettext as _
 
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, GObject, Gtk
 
 from .core.interfaces import capabilities_of
+from .widgets.account_header import (
+    AccountSurfacesMixin,
+    BellButton,
+    account_tabs,
+    initial_tab,
+)
 
 RESOURCE_PREFIX = "/io/github/sha5b/Cloudy"
 
-# Capability key -> (translated label, symbolic icon).
+
+def N_(message: str) -> str:
+    """Mark a string for translation; it is translated where it is shown."""
+    return message
+
+
+# Responsive thresholds (sp, so they follow the text-scaling factor).
+#: Below this an account's tab switcher moves from the header to a bottom bar
+#: (and the Activity panel covers the whole page).
+SWITCHER_BREAKPOINT = "max-width: 560sp"
+#: Below this the Activity panel overlays the tabs instead of sitting beside
+#: them (a tab next to a 360 px panel would drop under its own minimum).
+ACTIVITY_OVERLAY_BREAKPOINT = "max-width: 920sp"
+#: Below this the header's five tabs stack icon over label (Adw's narrow
+#: switcher) instead of ellipsizing "Cal…" / "Bo…" side by side.
+COMPACT_TABS_BREAKPOINT = "max-width: 760sp"
+#: Below this a tab's own list/detail split collapses to one pane at a time.
+SPLIT_BREAKPOINT = "max-width: 640sp"
+#: Smallest size a tab or the Overview is laid out at (phone width).
+MIN_PANE = (360, 200)
+#: Tabs that can't lay out narrower than their natural width yet; they scroll
+#: sideways instead of collapsing. Empty now that the Calendar's grid header
+#: wraps and its collapsed agenda has a "Show Calendar" button.
+NON_RESPONSIVE_TABS: frozenset = frozenset()
+
+# Capability key -> (translated label, symbolic icon). Tabs are Files, Mail,
+# Calendar, Chat and Board (account_header.TAB_ORDER); Activity (the header
+# bell) and Contacts (the header people button → its own window) are listed
+# for the command palette and status pages.
 CAPABILITY_UI = {
     "activity": (_("Activity"), "preferences-system-notifications-symbolic"),
     "files": (_("Files"), "folder-symbolic"),
     "mail": (_("Mail"), "mail-unread-symbolic"),
     "calendar": (_("Calendar"), "x-office-calendar-symbolic"),
-    "chat": (_("Chat"), "user-available-symbolic"),
-    "teams": (_("Teams"), "system-users-symbolic"),
+    "contacts": (_("Contacts"), "system-users-symbolic"),
+    "chat": (_("Chat"), "cloudy-chat-symbolic"),
+    # Team channels + notebooks. Called "Board" so it doesn't read as a
+    # shortcut to the Teams app — Cloudy *is* the client.
+    "teams": (_("Board"), "cloudy-board-symbolic"),
 }
 
 
 @Gtk.Template(resource_path=f"{RESOURCE_PREFIX}/ui/window.ui")
-class CloudyWindow(Adw.ApplicationWindow):
+class CloudyWindow(AccountSurfacesMixin, Adw.ApplicationWindow):
     __gtype_name__ = "CloudyWindow"
 
     toast_overlay = Gtk.Template.Child()
@@ -38,6 +75,7 @@ class CloudyWindow(Adw.ApplicationWindow):
         self._registry = app.registry
         self._engine = app.engine
 
+        self._surfaces_init()
         self._clear_account_views()
         self._account_shown = None
         self._last_tab: dict = {}  # account id -> last-viewed tab name
@@ -46,8 +84,14 @@ class CloudyWindow(Adw.ApplicationWindow):
         self._account_chat_badges: dict = {}  # account id -> unread-chat Gtk.Label
 
         self._bind_window_state()
+        self._setup_shortcuts_action()
+        self._setup_surface_actions()
         self.connect("close-request", self._on_close_request)
         self.sidebar_list.connect("row-selected", self._on_row_selected)
+        # Clicking the already-selected row emits no row-selected; on a
+        # collapsed (narrow) window it must still bring its page forward.
+        self.sidebar_list.connect("row-activated",
+                                  lambda *_: self.split_view.set_show_content(True))
         self._registry.connect("changed", lambda *_: self._refresh_sidebar())
         self._refresh_sidebar()
 
@@ -61,6 +105,83 @@ class CloudyWindow(Adw.ApplicationWindow):
         self._settings.bind(
             "window-maximized", self, "maximized", Gio.SettingsBindFlags.DEFAULT
         )
+
+    # -- keyboard shortcuts dialog ---------------------------------------
+    def _setup_shortcuts_action(self) -> None:
+        """``win.shortcuts`` (Ctrl+?) shows every keyboard shortcut. The menu
+        item used to point at ``win.show-help-overlay``, which nothing
+        provided, so it was permanently greyed out."""
+        if not hasattr(Adw, "ShortcutsDialog"):  # libadwaita < 1.8
+            return
+        action = Gio.SimpleAction.new("shortcuts", None)
+        action.connect("activate", lambda *_: self.show_shortcuts())
+        self.add_action(action)
+        app = self.get_application()
+        if app is not None:
+            app.set_accels_for_action("win.shortcuts", ["<primary>question"])
+
+    def _setup_surface_actions(self) -> None:
+        """``win.activity`` toggles the shown account's Activity panel (the
+        header bell); ``win.contacts`` opens its Contacts window."""
+        def toggle_activity(*_a):
+            split = self._activity_split
+            if split is not None:
+                self.show_activity(not split.get_show_sidebar())
+
+        def contacts(*_a):
+            account = self._registry.get(self._account_shown or "")
+            if account is not None and account.signed_in:
+                self.open_contacts(account)
+
+        for name, cb, accel in (("activity", toggle_activity, "<primary><shift>a"),
+                                ("contacts", contacts, "<primary><shift>c")):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", cb)
+            self.add_action(action)
+            app = self.get_application()
+            if app is not None:
+                app.set_accels_for_action(f"win.{name}", [accel])
+
+    #: (section title, [(accelerator, description), ...]) for the dialog.
+    SHORTCUTS = (
+        (N_("General"), (
+            ("<primary>k", N_("Go to anything (command palette)")),
+            ("<primary><shift>a", N_("Show or hide Activity")),
+            ("<primary><shift>c", N_("Open Contacts")),
+            ("<primary>comma", N_("Preferences")),
+            ("<primary>question", N_("Keyboard shortcuts")),
+            ("<primary>q", N_("Quit")),
+        )),
+        (N_("Mail"), (
+            ("<primary>n", N_("New message")),
+            ("<primary>r", N_("Reply")),
+            ("<primary><shift>r", N_("Reply all")),
+            ("<primary>f", N_("Search")),
+            ("<primary>i", N_("Mark as read")),
+            ("<primary>u", N_("Mark as unread")),
+            ("Insert", N_("Flag or unflag")),
+            ("e", N_("Archive")),
+            ("<primary><shift>v", N_("Move to folder")),
+            ("Delete", N_("Delete")),
+            ("<primary>a", N_("Select all")),
+        )),
+        (N_("Editors"), (
+            ("<primary>Return", N_("Send or save")),
+            ("Escape", N_("Close a message or event window, or the composer")),
+        )),
+        (N_("Calendar and Files"), (
+            ("Delete", N_("Delete the selected events or move files to the trash")),
+        )),
+    )
+
+    def show_shortcuts(self) -> None:
+        dialog = Adw.ShortcutsDialog()
+        for title, items in self.SHORTCUTS:
+            section = Adw.ShortcutsSection(title=_(title))
+            for accel, label in items:
+                section.add(Adw.ShortcutsItem(title=_(label), accelerator=accel))
+            dialog.add(section)
+        dialog.present(self)
 
     def _on_close_request(self, *_args) -> bool:
         """Closing the window hides it and keeps Cloudy running in the
@@ -86,7 +207,7 @@ class CloudyWindow(Adw.ApplicationWindow):
             self.content_nav.pop_to_tag("welcome")
 
     def _make_overview_row(self) -> Gtk.ListBoxRow:
-        row = Adw.ActionRow(title=_("Overview"), subtitle=_("Calendars and mail at a glance"))
+        row = Adw.ActionRow(title=_("Overview"), subtitle=_("Your day at a glance"))
         row.add_prefix(Gtk.Image.new_from_icon_name("view-grid-symbolic"))
         row.set_activatable(True)
         row._overview = True
@@ -100,8 +221,13 @@ class CloudyWindow(Adw.ApplicationWindow):
         if module is not None and not self._engine.is_enabled(account.module_id):
             subtitle = _("Turned off")
         else:
-            subtitle = _("Signed in") if account.signed_in else _("Sign-in pending")
+            subtitle = _("Signed in") if account.signed_in else _("Not signed in")
         row = Adw.ActionRow(title=esc(account.display_name), subtitle=subtitle)
+        # One line each: a long work address used to wrap mid-word across
+        # three lines; ellipsize instead (the full name is in the tooltip).
+        row.set_title_lines(1)
+        row.set_subtitle_lines(1)
+        row.set_tooltip_text(account.display_name)
         row.add_prefix(Gtk.Image.new_from_icon_name(icon))
 
         # Red chat badge (new Teams/Chat messages) + accent unread-mail badge.
@@ -151,9 +277,11 @@ class CloudyWindow(Adw.ApplicationWindow):
 
     def set_account_pending_invites(self, account_id: str, count: int) -> None:
         """Update the Calendar tab badge with the number of meeting invitations
-        awaiting an answer (called by the notifier's invite sweep)."""
+        awaiting an answer (called by the notifier's invite sweep). Before the
+        Activity feed has loaded, the header bell counts these too."""
         if account_id == getattr(self, "_account_shown", None):
             self._set_tab_badge("calendar", count)
+            self._update_bell(account_id)
 
     def set_account_channel_unread(self, account_id: str, count: int) -> None:
         """Update the Teams tab badge with the number of new posts in starred
@@ -218,10 +346,13 @@ class CloudyWindow(Adw.ApplicationWindow):
             return
         if getattr(row, "_overview", False):
             self._show_dashboard()
-            return
-        account = self._registry.get(getattr(row, "_account_id", ""))
-        if account is not None:
+        else:
+            account = self._registry.get(getattr(row, "_account_id", ""))
+            if account is None:
+                return
             self._show_account(account)
+        # Narrow window: the split view shows one pane — go to the content.
+        self.split_view.set_show_content(True)
 
     def _show_dashboard(self) -> None:
         from .widgets.dashboard_view import DashboardView
@@ -235,7 +366,8 @@ class CloudyWindow(Adw.ApplicationWindow):
         header.pack_end(refresh)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
-        toolbar.set_content(DashboardView(self))
+        view = DashboardView(self)
+        toolbar.set_content(_responsive(view, getattr(view, "_split", None)))
         page = Adw.NavigationPage(title=_("Overview"), tag="overview")
         page.set_child(toolbar)
         self.content_nav.replace([page])
@@ -252,16 +384,11 @@ class CloudyWindow(Adw.ApplicationWindow):
             self._show_disabled_account(account)
             return
         caps = capabilities_of(module) if module else []
-        # Hide surfaces a personal (consumer) account can't use: Teams Chat and
-        # the Teams (channels) tab have no consumer API. Mail/Calendar's own
-        # Teams/Shared sources are likewise hidden inside those views (see
-        # MailView/CalendarView).
-        if account.is_personal:
-            caps = [c for c in caps if c not in ("chat", "teams")]
-        # Activity is the notifier feed: always first, and the default tab on a
-        # fresh launch (the remembered-tab restore below still wins on return).
-        if caps:
-            caps = ["activity", *caps]
+        # At most five tabs (Files, Mail, Calendar, Chat, Board). A personal
+        # (consumer) account has no Teams Chat / channels API, so those are
+        # dropped; Mail/Calendar's own Teams/Shared sources are likewise hidden
+        # inside those views. Activity and Contacts live in the header.
+        tabs = account_tabs(caps, is_personal=account.is_personal)
 
         stack = Adw.ViewStack()
         self._clear_account_views()
@@ -269,12 +396,16 @@ class CloudyWindow(Adw.ApplicationWindow):
         self._account_shown = account.id
         # Each tab starts as an empty holder; its view is built the first time
         # the tab is actually shown (see _build_tab).
-        for key in caps:
+        for key in tabs:
             label, icon = CAPABILITY_UI.get(key, (key, "application-x-addon-symbolic"))
-            host = Adw.Bin()
+            # A BreakpointBin per tab: once the view is built, its list/detail
+            # split collapses when the tab gets narrow (see _build_tab).
+            host = Adw.BreakpointBin(width_request=MIN_PANE[0],
+                                     height_request=MIN_PANE[1])
             self._tab_hosts[key] = host
             page = stack.add_titled(host, key, label)
             page.set_icon_name(icon)
+            page.set_use_underline(False)
             self._tab_pages[key] = page
 
         # Seed the tab badges with the notifier's counts: unread mail, chats
@@ -290,10 +421,10 @@ class CloudyWindow(Adw.ApplicationWindow):
                 self._set_tab_badge("teams",
                                     notifier.channel_unread_count(account.id))
 
-        # Re-open on the tab the user last left for this account.
-        remembered = self._last_tab.get(account.id)
-        if remembered and stack.get_child_by_name(remembered) is not None:
-            stack.set_visible_child_name(remembered)
+        # Open on the tab the user last left for this account, else Mail.
+        first = initial_tab(tabs, self._last_tab.get(account.id))
+        if first is not None:
+            stack.set_visible_child_name(first)
         stack.connect("notify::visible-child-name", self._on_tab_changed)
         self._build_tab(account, stack.get_visible_child_name())
 
@@ -301,20 +432,109 @@ class CloudyWindow(Adw.ApplicationWindow):
         switcher = Adw.ViewSwitcher(policy=Adw.ViewSwitcherPolicy.WIDE)
         switcher.set_stack(stack)
         header.set_title_widget(switcher)
-        # Account sign-in/out/remove live in Preferences → Accounts now; each tab
-        # carries its own contextual settings (e.g. the calendar's Calendars
-        # popover). The header just switches tabs and refreshes.
+        # Narrow: the tabs don't fit in a header — show the account's name up
+        # there and move the switcher to a bottom bar (the GNOME pattern).
+        narrow_title = Adw.WindowTitle(title=account.display_name)
+        switcher_bar = Adw.ViewSwitcherBar(stack=stack)
+        # Account sign-in/out/remove live in Preferences → Accounts; each tab
+        # carries its own contextual settings. The header switches tabs,
+        # refreshes, and opens the account's Contacts and Activity.
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
         refresh.connect("clicked", lambda *_: self._refresh_account(account))
-        header.pack_end(refresh)
+        header.pack_start(refresh)
+        bell = BellButton() if tabs and account.signed_in else None
+        if bell is not None:
+            header.pack_end(bell)
+        if "contacts" in caps and account.signed_in:
+            people = Gtk.Button(icon_name="system-users-symbolic",
+                                tooltip_text=_("Contacts"))
+            people.update_property([Gtk.AccessibleProperty.LABEL], [_("Contacts")])
+            people.connect("clicked", lambda *_: self.open_contacts(account))
+            header.pack_end(people)
 
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
         toolbar.set_content(stack)
+        toolbar.add_bottom_bar(switcher_bar)
+
+        frame = Adw.BreakpointBin(width_request=MIN_PANE[0], height_request=MIN_PANE[1])
+        if bell is not None:
+            split = self._build_activity_split(account, toolbar, bell)
+            frame.set_child(split)
+            # Medium: the panel overlays the tabs instead of squeezing them.
+            medium = Adw.Breakpoint.new(
+                Adw.BreakpointCondition.parse(ACTIVITY_OVERLAY_BREAKPOINT))
+            medium.add_setter(split, "collapsed", True)
+            frame.add_breakpoint(medium)
+        else:
+            split = None
+            frame.set_child(toolbar)
+        # Breakpoints: only the LAST matching one applies, so each narrower
+        # one repeats the setters of the wider ones.
+        compact = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(COMPACT_TABS_BREAKPOINT))
+        compact.add_setter(switcher, "policy", Adw.ViewSwitcherPolicy.NARROW)
+        if split is not None:
+            compact.add_setter(split, "collapsed", True)
+        frame.add_breakpoint(compact)
+        # Narrow: bottom tab bar, and the Activity panel covers the whole page
+        # like a pushed page would.
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(SWITCHER_BREAKPOINT))
+        narrow.add_setter(header, "title-widget", narrow_title)
+        narrow.add_setter(switcher_bar, "reveal", True)
+        if split is not None:
+            narrow.add_setter(split, "collapsed", True)
+            narrow.add_setter(split, "sidebar-width-fraction", 1.0)
+            narrow.add_setter(split, "max-sidebar-width", 10000.0)
+            narrow.add_setter(split, "min-sidebar-width", 0.0)
+        frame.add_breakpoint(narrow)
 
         page = Adw.NavigationPage(title=account.display_name, tag=f"account:{account.id}")
-        page.set_child(toolbar)
+        page.set_child(frame)
         self.content_nav.replace([page])
+
+    def _build_activity_split(self, account, content, bell) -> Adw.OverlaySplitView:
+        """Wrap the account page in an OverlaySplitView whose (right-hand)
+        sidebar is the Activity panel, toggled by the header bell."""
+        from .widgets.activity_view import ActivityView
+
+        panel_header = Adw.HeaderBar(show_back_button=False)
+        panel_header.set_title_widget(Adw.WindowTitle(title=_("Activity")))
+        close = Gtk.Button(icon_name="go-previous-symbolic",
+                           tooltip_text=_("Close Activity"))
+        close.connect("clicked", lambda *_: self.show_activity(False))
+        panel_header.pack_start(close)
+        view = ActivityView(self, account, columns=1,
+                            on_items=lambda items, aid=account.id:
+                            self._on_activity_items(aid, items))
+        self._account_activity_view = view
+        panel = Adw.ToolbarView()
+        panel.add_top_bar(panel_header)
+        panel.set_content(view)
+        panel.add_css_class("cloudy-activity-panel")
+
+        # pin_sidebar: the panel is opened by the bell only — without it the
+        # split hides/shows the sidebar on its own whenever a breakpoint
+        # (un)collapses it, e.g. on every resize across 920sp.
+        split = Adw.OverlaySplitView(sidebar_position=Gtk.PackType.END,
+                                     show_sidebar=False, pin_sidebar=True,
+                                     enable_show_gesture=False,
+                                     min_sidebar_width=320, max_sidebar_width=400,
+                                     sidebar_width_fraction=0.32)
+        split.set_content(content)
+        split.set_sidebar(panel)
+        # Docked beside the tabs the bell toggles the panel; overlaid (medium
+        # and narrow windows) it covers the bell, so it gets its own close.
+        split.bind_property("collapsed", close, "visible",
+                            GObject.BindingFlags.SYNC_CREATE)
+        bell.button.bind_property("active", split, "show-sidebar",
+                                  GObject.BindingFlags.BIDIRECTIONAL
+                                  | GObject.BindingFlags.SYNC_CREATE)
+        split.connect("notify::show-sidebar", lambda sp, _p, aid=account.id:
+                      self._on_activity_shown(aid, sp.get_show_sidebar()))
+        self._activity_split = split
+        self._bell = bell
+        self._update_bell(account.id)
+        return split
 
     def _on_tab_changed(self, stack, _pspec) -> None:
         name = stack.get_visible_child_name()
@@ -326,7 +546,6 @@ class CloudyWindow(Adw.ApplicationWindow):
     #: Views the rest of the window talks to directly (notifier refreshes, deep
     #: links). Filled in by _build_tab as each tab is first shown.
     _VIEW_ATTRS = {
-        "activity": "_account_activity_view",
         "mail": "_account_mail_view",
         "chat": "_account_chat_view",
         "calendar": "_account_calendar_view",
@@ -337,6 +556,9 @@ class CloudyWindow(Adw.ApplicationWindow):
         badge detached ViewStackPages and refetch for views no longer in the
         widget tree."""
         self._account_stack = None
+        self._activity_split = None  # the header bell's panel (OverlaySplitView)
+        self._bell = None
+        self._account_activity_view = None
         self._tab_pages = {}   # capability key -> Adw.ViewStackPage (tab badges)
         self._tab_hosts = {}   # capability key -> Adw.Bin holding the view
         self._built_tabs = set()
@@ -356,7 +578,13 @@ class CloudyWindow(Adw.ApplicationWindow):
         self._built_tabs.add(key)
         label = CAPABILITY_UI.get(key, (key, ""))[0]
         view = self._capability_placeholder(account, key, label)
-        host.set_child(view)
+        if key in NON_RESPONSIVE_TABS and not isinstance(view, Adw.StatusPage):
+            host.set_child(Gtk.ScrolledWindow(
+                hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                vscrollbar_policy=Gtk.PolicyType.NEVER, child=view))
+        else:
+            host.set_child(view)
+            _add_split_breakpoint(host, getattr(view, "_split", None))
         # A StatusPage stand-in (signed out / nothing to show) is not a view the
         # notifier or deep links can drive — leave the reference at None.
         attr = self._VIEW_ATTRS.get(key)
@@ -371,8 +599,12 @@ class CloudyWindow(Adw.ApplicationWindow):
         status = Adw.StatusPage(
             icon_name="action-unavailable-symbolic",
             title=_("%s is turned off") % esc(account.display_name),
-            description=_("Enable this account in Preferences → Accounts."),
+            description=_("Turn its services back on in Preferences → Accounts."),
         )
+        open_prefs = Gtk.Button(label=_("Open Preferences"), halign=Gtk.Align.CENTER,
+                                action_name="app.preferences")
+        open_prefs.add_css_class("pill")
+        status.set_child(open_prefs)
         header = Adw.HeaderBar()
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
@@ -382,7 +614,7 @@ class CloudyWindow(Adw.ApplicationWindow):
         self.content_nav.replace([page])
 
     def _refresh_account(self, account) -> None:
-        self.get_application().cache.invalidate(prefix=account.id)
+        self.get_application().cache.invalidate(prefix=f"{account.id}:")
         self._show_account(account)
 
     # -- account actions exposed to Preferences ---------------------------
@@ -406,14 +638,8 @@ class CloudyWindow(Adw.ApplicationWindow):
         if self._account_mail_view is not None:
             self._account_mail_view.open_message(message_id)
 
-    def open_account_tab(self, account, tab) -> None:
-        """Show an account and switch to its Files/Mail/Calendar tab (used by the
-        Dashboard's pinned-source shortcuts)."""
-        self._select_sidebar_account(account.id)
-        if self._account_shown != account.id:
-            return
-        if self._account_stack is not None:
-            self._account_stack.set_visible_child_name(tab)
+    # open_account_tab (tabs + the "activity" / "contacts" header surfaces)
+    # lives in AccountSurfacesMixin (widgets/account_header.py).
 
     def open_chat(self, account, chat_id) -> None:
         """Show the account's Chat tab and open a specific conversation."""
@@ -504,6 +730,9 @@ class CloudyWindow(Adw.ApplicationWindow):
             except Exception:  # noqa: BLE001
                 pass
         app.evict_account_client(account.id)
+        # Drop its cached mail/agenda/chats/libraries ("<id>:" — not a bare
+        # prefix, which would also hit "microsoft-10" when removing "-1").
+        app.cache.invalidate(prefix=f"{account.id}:")
         self._registry.remove(account.id)
         try:
             from .core.eds_publish import remove_account_events_async
@@ -522,10 +751,6 @@ class CloudyWindow(Adw.ApplicationWindow):
     def _capability_placeholder(self, account, key, label) -> Gtk.Widget:
         # Signed-in surfaces get their real views.
         if account.signed_in:
-            if key == "activity":
-                from .widgets.activity_view import ActivityView
-
-                return ActivityView(self, account)
             if key == "files":
                 from .widgets.files_view import FilesView
 
@@ -552,7 +777,7 @@ class CloudyWindow(Adw.ApplicationWindow):
             title=label,
         )
         if account.signed_in:
-            status.set_description(_("No items to show yet."))
+            status.set_description(_("Nothing to show yet."))
         else:
             from .widgets.format import esc
 
@@ -601,13 +826,16 @@ class CloudyWindow(Adw.ApplicationWindow):
             SCOPES_BASE,
             SCOPES_CHANNELS,
             SCOPES_CHAT,
+            SCOPES_DIRECTORY,
             SCOPES_FILES,
             SCOPES_GROUPS,
             SCOPES_MAIL,
             SCOPES_MAIL_SHARED,
+            SCOPES_MAILBOX_SETTINGS,
             SCOPES_NOTES,
             SCOPES_PEOPLE,
             SCOPES_PRESENCE,
+            SCOPES_PRESENCE_WRITE,
             SCOPES_TEAMS,
         )
 
@@ -616,11 +844,14 @@ class CloudyWindow(Adw.ApplicationWindow):
             # Request all capability scopes up front so a single consent covers
             # Files, Teams, Mail, Calendar, group + shared mailboxes/calendars,
             # Chat (Teams messages), Teams channels + OneNote (the Teams tab),
-            # and People (To-field autocomplete).
+            # People (To-field autocomplete + directory search), the
+            # organisation directory (Contacts → Directory) and mailbox
+            # settings (automatic replies, inbox rules / Block sender).
             result = auth.sign_in_interactive(
                 SCOPES_BASE + SCOPES_FILES + SCOPES_TEAMS + SCOPES_GROUPS
                 + SCOPES_MAIL + SCOPES_MAIL_SHARED + SCOPES_PEOPLE + SCOPES_CHAT
-                + SCOPES_PRESENCE + SCOPES_CHANNELS + SCOPES_NOTES
+                + SCOPES_PRESENCE + SCOPES_PRESENCE_WRITE + SCOPES_MAILBOX_SETTINGS
+                + SCOPES_DIRECTORY + SCOPES_CHANNELS + SCOPES_NOTES
             )
             try:
                 ident = GraphAuth.fetch_userprincipalname(result["access_token"])
@@ -670,7 +901,7 @@ class CloudyWindow(Adw.ApplicationWindow):
             )
             % provider_label,
         )
-        dialog.add_response("ok", _("OK"))
+        dialog.add_response("close", _("Close"))
         dialog.present(self)
 
     def push_content(self, page) -> None:
@@ -743,11 +974,11 @@ class CloudyWindow(Adw.ApplicationWindow):
             return result
 
         EventWindow(self, on_calendar=account.display_name, create_fn=create,
-                    initial=initial, title=_("Add event")).present()
+                    initial=initial, title=_("Add Event")).present()
 
     # -- helpers ----------------------------------------------------------
     def add_toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast(title=message))
+        self.toast_overlay.add_toast(Adw.Toast(title=message, use_markup=False))
 
     def add_undo_toast(self, message: str, on_undo, *, label=None,
                        timeout: int = 6) -> None:
@@ -755,9 +986,45 @@ class CloudyWindow(Adw.ApplicationWindow):
         ``on_undo()`` when pressed. Used for reversible file operations so a
         delete/move/rename can be taken back. ``timeout`` seconds before it
         auto-dismisses (0 = until dismissed)."""
-        from gettext import gettext as _
-
-        toast = Adw.Toast(title=message, timeout=timeout)
+        toast = Adw.Toast(title=message, timeout=timeout, use_markup=False)
         toast.set_button_label(label or _("Undo"))
         toast.connect("button-clicked", lambda _t: on_undo())
         self.toast_overlay.add_toast(toast)
+
+
+def _add_split_breakpoint(host, split) -> None:
+    """Collapse ``split`` (a view's list/detail Adw.NavigationSplitView) when
+    ``host`` (an Adw.BreakpointBin) gets narrower than SPLIT_BREAKPOINT, so a
+    tab works one pane at a time on a small window instead of forcing the
+    window wider. Views reveal their content pane with set_show_content()."""
+    if split is None or not isinstance(split, Adw.NavigationSplitView):
+        return
+    _hide_sidebar_back_buttons(split)
+    bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(SPLIT_BREAKPOINT))
+    bp.add_setter(split, "collapsed", True)
+    host.add_breakpoint(bp)
+
+
+def _hide_sidebar_back_buttons(split) -> None:
+    """An inner sidebar header must not grow a back button: on a collapsed
+    (narrow) window it would point at the main sidebar, duplicating the one
+    the account header already shows — two stacked back arrows."""
+    sidebar = split.get_sidebar()
+    stack = [sidebar] if sidebar is not None else []
+    while stack:
+        widget = stack.pop()
+        if isinstance(widget, Adw.HeaderBar):
+            widget.set_show_back_button(False)
+            continue
+        child = widget.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
+def _responsive(child, split) -> Gtk.Widget:
+    """Wrap ``child`` in a BreakpointBin that collapses its split on narrow."""
+    host = Adw.BreakpointBin(width_request=MIN_PANE[0], height_request=MIN_PANE[1])
+    host.set_child(child)
+    _add_split_breakpoint(host, split)
+    return host

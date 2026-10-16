@@ -7,6 +7,7 @@ from gettext import gettext as _
 from ...core.interfaces import (
     CalendarCapability,
     ChatCapability,
+    ContactsCapability,
     FilesCapability,
     MailCapability,
     ModuleContext,
@@ -17,7 +18,8 @@ from ...core.interfaces import (
 
 
 class GmailModule(
-    ServiceModule, FilesCapability, MailCapability, CalendarCapability, ChatCapability
+    ServiceModule, FilesCapability, MailCapability, CalendarCapability,
+    ContactsCapability, ChatCapability,
 ):
     id = "gmail"
     name = _("Gmail")
@@ -52,6 +54,10 @@ class GmailModule(
         return []
 
     def list_events(self, calendar_id: str, start, end) -> list:
+        return []
+
+    # ContactsCapability — Google Contacts; the view talks to GoogleClient.
+    def list_contacts(self) -> list:
         return []
 
     # ChatCapability — Google Chat (Workspace only). The view talks to

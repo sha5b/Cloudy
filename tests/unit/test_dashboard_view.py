@@ -71,6 +71,13 @@ class TestLocalDate(unittest.TestCase):
 
     def test_unparseable_is_none(self):
         self.assertIsNone(_local_date(""))
+
+    def test_google_all_day_bare_date(self):
+        # Google all-day starts are bare dates: counted on that day ("Events
+        # today") and sorted at the start of it, not after every timed event.
+        self.assertEqual(_local_date("2026-08-27"), date(2026, 8, 27))
+        self.assertLess(_iso_sort_key("2026-08-27"),
+                        _iso_sort_key("2026-08-27T09:00:00"))
         self.assertIsNone(_local_date("not-a-stamp"))
 
 
@@ -84,6 +91,12 @@ class TestUnreadChats(unittest.TestCase):
     def test_no_chats_is_zero(self):
         self.assertEqual(_unread_chats([]), 0)
 
+    def test_accepts_the_aggregate_account_chat_pairs(self):
+        # DashboardView._data["chats"] holds (account, chat) tuples.
+        acct = object()
+        chats = [(acct, {"id": "1", "unread": True}), (acct, {"id": "2"})]
+        self.assertEqual(_unread_chats(chats), 1)
+
     def test_starred_channels_cannot_inflate_the_badge(self):
         # The badge input is the chat list only; channel posts (the Activity
         # feed's other half) are counted nowhere in this computation.
@@ -92,16 +105,17 @@ class TestUnreadChats(unittest.TestCase):
 
 @_skip
 class TestStatusPageEscapes(unittest.TestCase):
-    """The shared status_page must escape markup itself — callers pass raw
-    text (e.g. a str(error) off a Graph payload with '&'/'<')."""
+    """Callers pass raw text (e.g. a str(error) off a Graph payload with
+    '&'/'<'). The title label is plain text, the description is markup — so
+    only the description may be escaped, or the title shows '&amp;'."""
 
     def setUp(self):
         Gtk.init_check()
 
-    def test_title_and_description_are_escaped(self):
+    def test_description_escaped_title_verbatim(self):
         page = status_page("dialog-warning-symbolic", "A & B <tag>",
                            "Couldn't load: <err>")
-        self.assertEqual(page.get_title(), esc("A & B <tag>"))
+        self.assertEqual(page.get_title(), "A & B <tag>")
         self.assertEqual(page.get_description(), esc("Couldn't load: <err>"))
 
     def test_description_is_cleared_when_missing(self):

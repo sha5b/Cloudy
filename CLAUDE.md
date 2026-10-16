@@ -16,7 +16,7 @@ make build    # meson compile (auto-configures _build/ first)
 make install  # install into local prefix (prunes the old package tree first)
 make test     # meson test: 4 validators (desktop/schema/metainfo/blueprint) + the logic unit suite
 make test-unit # just the headless logic unit tests (tests/unit/, fast, no build/schema needed)
-make lint     # just py_compile over src + nautilus-extension
+make lint     # just py_compile over src
 make ruff     # unused/undefined/shadowed names + unused locals (config in pyproject.toml)
 make venv     # (re)build the uv development environment
 make clean
@@ -26,7 +26,7 @@ make clean
 - `window.py` **cannot be imported standalone** in a smoke test — its `Gtk.Template` needs the compiled gresource. Skip it (and `application.py`, which imports it). py_compile still validates them.
 - **Single-instance** app: quit a running instance before relaunching, or a new launch just hands off and exits 0.
 - **New GSettings keys require `make build`** (recompiles + reinstalls the schema). `Gio.Settings.new()` *aborts the process* if the schema isn't installed.
-- App icons: edit the SVG at `data/icons/hicolor/scalable/apps/io.github.sha5b.Cloudy.svg`, then regenerate the PNG sizes with `magick` (the only raster tool available here — no rsvg/inkscape) into `data/icons/hicolor/<size>x<size>/apps/` (sizes 48/64/128/256/512, all wired into `data/icons/meson.build`).
+- App icons: **never hand-edit the generated icons.** Edit `data/icons/logo-source.svg` (or the tone/colour constants in `scripts/make-icons.py`) and run `python3 scripts/make-icons.py` — it regenerates the installed app icon (light-cloud variant) + PNG sizes 16–512, the light-scheme variant in `data/icons/on-light/` (bundled as resources), and the website logo/favicons. `core/theme_icon.py` keeps a per-user copy of the app icon on the variant matching the colour scheme (non-Flatpak). The symbolic icon is separate and hand-maintained.
 
 ## Credentials
 
@@ -36,7 +36,7 @@ Real OAuth IDs/secrets live **outside git** in `.env` (repo root, gitignored) or
 
 **Two independent capability domains, one shell:**
 
-- **Files = rclone FUSE mounts** (`modules/microsoft365/mounts.py`). rclone does its *own* browser auth (built-in app id), reused per account. Mount → live two-way network drive (not a synced copy) that appears in Nautilus and the in-app browser. Mount layout (`mount-layout` setting) is `one-folder` or `individual` (per-account `Account.mount_location`).
+- **Files = rclone FUSE mounts** (`modules/microsoft365/mounts.py`). rclone does its *own* browser auth (built-in app id), reused per account. Mount → live two-way network drive (not a synced copy) that appears in the file-manager sidebar (a GTK bookmark) and the in-app browser. Each `rclone mount --daemon` is started in its **own systemd user scope** (`MountManager._detached_prefix`) so it outlives the app: Cloudy is D-Bus-activated into a `KillMode=control-group` unit, and without the scope quitting the app killed every mount. Drives stay mounted until the user unmounts them; startup only remounts ones that died (reboot/crash). Mount layout (`mount-layout` setting) is `one-folder` or `individual` (per-account `Account.mount_location`).
 - **Mail + Calendar = REST clients** built per account by `widgets/clients.py::build_account_client` → `GraphClient` (`modules/microsoft365/graph.py`) or `GoogleClient` (`modules/gmail/google_client.py`). **Both clients return the same normalized dict shapes** so the views are provider-agnostic.
 
 **Auth** (`core/auth/`): Microsoft = MSAL (`msal_graph.py`); Google = hand-rolled loopback+PKCE on urllib (`google_oauth.py`). Tokens live in **libsecret** (`core/secrets.py`). Sign-in requests **all** scopes up front (concatenated in `window.py::_microsoft_sign_in_worker` / the Google default list) so one consent covers everything. **Adding a scope forces existing accounts to Sign Out → Sign In** — the Mail/Calendar views surface this with an inline "Re-sign in" button on scope errors (`is_scope_error`).
@@ -53,7 +53,9 @@ Real OAuth IDs/secrets live **outside git** in `.env` (repo root, gitignored) or
 
 **Application lifecycle** (`application.py`): `CloudyApplication(Adw.Application)` with `HANDLES_OPEN` so it acts as the system Mail/Calendar handler — `do_open` routes `mailto:` → `ComposeWindow` and `.ics` → `EventWindow` (see `window.open_compose_from_mailto` / `open_event_from_ics`). It owns `registry`, `cache`, `engine`, `secrets`, `sync_manager`, `notifier`. Background mode (`run-in-background`, default off): `window` close-request hides + `app.hold()` instead of quitting.
 
-**Desktop integration**: `core/notifications.py` polls for new mail / upcoming events and raises `Gio.Notification` (use `Gio.Action.print_detailed_name` + `set_default_action` — `set_default_action_and_target_value` is NOT in this GLib binding). `core/eds_publish.py` best-effort mirrors the user's calendar into a local Evolution Data Server calendar (guarded; off by default). `core/dbus_service.py` exports a status service the host Nautilus extension reads for emblems.
+**Presence**: `core/presence.py` publishes the user's own Teams presence (session `setPresence` keyed by the app's client id, Away after 5 min GNOME idle via `org.gnome.Mutter.IdleMonitor`, `clearPresence` on quit) and the chat header's manual status (`setUserPreferredPresence`). Needs `Presence.ReadWrite`; on a scope error it parks quietly and the status menu shows "Re-sign in".
+
+**Desktop integration**: `core/notifications.py` polls for new mail / upcoming events and raises `Gio.Notification` (use `Gio.Action.print_detailed_name` + `set_default_action` — `set_default_action_and_target_value` is NOT in this GLib binding). `core/eds_publish.py` best-effort mirrors the user's calendar into a local Evolution Data Server calendar (guarded; off by default).
 
 **Modules** (`core/plugin_engine.py` + `core/interfaces.py`): provider capabilities are declared per `ServiceModule`; `capabilities_of(module)` drives which tabs an account shows. Module on/off is **per provider** (`enabled-modules` setting toggles the whole `module_id`, shared by all accounts of that provider).
 
@@ -66,4 +68,4 @@ Real OAuth IDs/secrets live **outside git** in `.env` (repo root, gitignored) or
 - **Accessing your *own* address as a "shared" source returns Graph 403** — expected; use the **Me** source for your own mailbox.
 - **Google "Testing" publishing status** expires refresh tokens after 7 days.
 - `make install` prunes the installed package tree first (meson never deletes), so renamed/removed modules don't linger as phantom providers.
-- **Forward-compat for optional namespaces**: never hard-pin a *minor* version of an optional GI namespace. Route WebKit / EDS (EDataServer, ECal, ICalGLib) / Xdp — and any new optional integration — through `core/gi_compat.py::require(namespace, candidates)`, and treat a `None` return as "feature unavailable" (degrade, never crash). `Gtk` (4.0) and `Adw` (1) stay pinned on purpose — they're major API contracts. The Nautilus extension tries `4.1`/`4.0` for the same reason.
+- **Forward-compat for optional namespaces**: never hard-pin a *minor* version of an optional GI namespace. Route WebKit / EDS (EDataServer, ECal, ICalGLib) / Xdp — and any new optional integration — through `core/gi_compat.py::require(namespace, candidates)`, and treat a `None` return as "feature unavailable" (degrade, never crash). `Gtk` (4.0) and `Adw` (1) stay pinned on purpose — they're major API contracts.

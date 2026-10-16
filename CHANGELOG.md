@@ -9,6 +9,119 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Account header redesign**: at most five tabs — **Files, Mail, Calendar,
+  Chat, Board** — with matching single-colour icons; an account opens on
+  **Mail** (or the tab you last used). **Activity** moved to a **bell** button
+  with a badge (invitations awaiting a reply + new @mentions/reactions) that
+  opens the feed in a right-hand panel (overlaid on medium windows, full
+  page at phone width; Ctrl+Shift+A). **Contacts** moved to a **people**
+  button that opens its own window (size remembered; Ctrl+Shift+C). Deep
+  links, the command palette and notifications that pointed at the old tabs
+  open the new surfaces.
+- **Contacts come from the server**: a source picker with **Directory**
+  (everyone in your organisation — Microsoft `/users`, Google Workspace
+  directory; the default for work and Workspace accounts), **Frequent**
+  (Microsoft People ranking), **Other Contacts** (people you've emailed;
+  the default for consumer Gmail) and **My Contacts** (the saved, editable
+  address book). Directory entries are read-only with **Save to My
+  Contacts**; empty, permission and error states are explained, with
+  **Sign In Again** / **Show Directory** actions. The To/Cc/Bcc suggestions
+  also draw on the loaded Directory, and an address-book button in those
+  fields opens Contacts to **Add to Recipients**.
+
+### Fixed
+- Contacts looked empty for work accounts: they listed only the personal
+  Outlook contacts folder, which most organisation users never fill.
+- Chat and Board tab icons used half-transparent layers that rendered as a
+  grey block; redrawn as plain symbolic glyphs.
+
+### Added
+- **Contacts tab** (Microsoft + Google): browse your whole address book A–Z
+  (pages load as you scroll), type-ahead filter + server search, contact card
+  with photo, e-mail / phone / work / notes, create / edit (non-modal editor) /
+  delete, Outlook contact folders and Google contact groups (new / delete),
+  and **Email**, **Chat** (Teams, work/school) and **New Event** actions.
+- **Recipient suggestions** in To/Cc/Bcc and New Chat: a new popover
+  (replacing the deprecated `GtkEntryCompletion`) over all saved contacts, the
+  People / "other contacts" list and — as you type — the organisation
+  directory (Microsoft `/me/people?$search`, Google Workspace directory).
+  Up/Down/Enter/Tab/Escape, `,` or `;` between recipients; contact groups
+  expand into their members, distribution lists on Ctrl+Enter.
+- **Mail**: Group by Conversation (threaded list with counts), sort by date /
+  sender / subject / importance (Microsoft), Focused / Other filter + "Move to
+  Focused/Other" (sender override), Automatic Replies (out of office), Rules /
+  Gmail Filters (list, on/off for Outlook, delete, create) and **Block
+  Sender**, **Unsubscribe** (one-click RFC 8058 POST after confirmation,
+  `mailto:` via the composer, web page via the browser), **Print** (Ctrl+P),
+  and rich (HTML) signatures edited with the rich editor.
+- **Re-consent needed (once, bundled)**: Microsoft `MailboxSettings.ReadWrite`
+  and `User.ReadBasic.All` (Contacts → Directory);
+  Google `contacts` (write), `directory.readonly`, `gmail.settings.basic`
+  — together with `Presence.ReadWrite`. Features needing them show
+  **Sign In Again** until then; everything else keeps working.
+- **Presence publishing**: while Cloudy runs you show as Available in Teams
+  (Away after 5 minutes idle, cleared on quit), plus a status picker (Busy, Do
+  not disturb, Be right back, Appear away, Appear offline, timed reset). Needs
+  the new `Presence.ReadWrite` scope — sign out and in once.
+- **Chat**: send any file type (up to 250 GB via upload sessions, drag-and-drop,
+  pasted files, progress), received files as chips with preview / open /
+  download, animated GIFs, code snippets, readable cards, real quoted replies,
+  any-emoji reactions, pinned messages, Join meeting / Hide / Leave, a
+  "new messages ↓" pill, live updates of reactions and edits on older messages,
+  and a notification when someone reacts to your message.
+- **Calendar**: Day / Work week / Week time-grid views, drag to reschedule and
+  resize, recurring events (occurrence vs series), reminders, required /
+  optional attendees, free/busy (Microsoft), attachments, show-as / private /
+  time zone, per-calendar colours and visibility, RSVP with message or a
+  proposed new time, cancel meeting, server-side event search.
+- **Mail**: reply / reply-all / forward keep composer edits; archive / junk /
+  restore with Undo; folder create / rename / delete; Outlook categories and
+  Gmail labels; server-side unread / flagged / attachment filters; draft
+  autosave with a close prompt; scheduled send (Microsoft); large Gmail
+  attachments; conversation strip; save as `.eml`; opening `.eml` files.
+- **Copy Share Link** in the in-app file browser (works on personal OneDrive).
+- **Adaptive layout** down to 360 px; Keyboard Shortcuts dialog (Ctrl+?).
+- **Theme-aware app icon**: black cloud on light, white cloud on dark; every
+  icon is generated from `data/icons/logo-source.svg` by
+  `scripts/make-icons.py` (app icon 16–512 px, favicons, touch icon).
+
+### Changed
+- **Mounts outlive the app**: each `rclone mount` runs in its own systemd user
+  scope. Before, quitting Cloudy (a D-Bus-activated unit with
+  `KillMode=control-group`) killed every drive, and each launch remounted them
+  all. Listings now stay cached for 24 h (server changes still arrive within
+  ~15 s) and opened files for a week.
+- Mark as read / unread moved to Ctrl+I / Ctrl+U (Ctrl+Q is Quit).
+- Account ids are never reused, so a new account can't inherit a removed
+  account's cached mail or notification state.
+- Preferences: the unused "Sync type" option is gone; removing an account now
+  asks first; grouping and wording follow the GNOME HIG.
+
+### Removed
+- The **Nautilus extension** and its D-Bus status service (a leftover per-user
+  copy is deleted on startup). Drives still appear in the file-manager sidebar.
+- The "Open in Teams" chat menu entry — Cloudy is the chat client.
+
+### Fixed
+- Chat: duplicate "Load older" buttons, messages out of order after a reaction,
+  raw markdown in sent bubbles, failed image/file sends reported as sent,
+  attachments landing in another chat, downloads saving a login page instead
+  of the file, Teams emoji disappearing, edits/reactions wiping history.
+- Mail: Ctrl+A → Delete in Unread trashing read mail, attachments never
+  opening in the pop-out window, remote-content leaks (CSP), Gmail draft
+  re-save 404, duplicate draft attachments, inline-image (`cid:`) parsing.
+- Calendar: all-day ⇄ timed conversion, midnight-ending events on an extra
+  day, guests never told about Google cancellations, recurring Google events
+  without a time zone.
+- Calendar Day/Week view spinning a CPU core forever when opened in a narrow
+  window (its initial scroll re-queued itself until the grid had a size).
+- Overview crash for work accounts with chats; blank toasts and error pages
+  for text containing "&"; parallel mounts losing sidebar bookmarks or mount
+  records; remounting over a dead mount; the blank "checkmark" icon.
+
 ## [0.3.5] - 2026-08-27
 
 ### Added (second wave)

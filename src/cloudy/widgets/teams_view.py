@@ -29,11 +29,13 @@ from ..modules.microsoft365.graph_markup import html_to_pango, strip_html
 from .editor_window import EditorWindow
 from .format import esc, relative_time
 from .imaging import shrink_image_bytes, texture_from_png_bytes
+from .metrics import SPACE_M, SPACE_S
 from .source_nav import (
     SCOPE_HINT,
     action_row,
     attachment_chip,
     clear_listbox,
+    ellipsize_dropdown,
     friendly_error,
     is_muted,
     is_pinned,
@@ -67,7 +69,7 @@ class NoteEditorWindow(EditorWindow):
     def __init__(self, view, page, content_html: str = ""):
         original_title = "" if page is None else (page.get("title") or "")
         super().__init__(view._window,
-                         title=original_title or _("New page"),
+                         title=original_title or _("New Page"),
                          primary_label=_("Save"))
         self._view = weakref.ref(view)  # the window can outlive the view
         self._main_window = view._window
@@ -190,7 +192,10 @@ class TeamsView(Adw.Bin):
         # channel id -> older-page cursor (Graph @odata.nextLink) powering the
         # "Load older messages" button atop the conversation.
         self._conv_tokens: dict = {}
-        self._conv_loading = False  # an older-page fetch is in flight
+        # Channel id whose older-page fetch is in flight (None = none). Per
+        # channel: a late reply for a channel the user left must not clear
+        # the flag of the one now loading (→ duplicate fetch).
+        self._conv_loading = None
 
         self.set_child(self._build_layout())
         self._load_teams()
@@ -204,20 +209,24 @@ class TeamsView(Adw.Bin):
         # -- sidebar: Teams, each expanding to its channels --------------
         self._teams_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self._teams_list.add_css_class("boxed-list")
-        self._teams_list.set_margin_top(8)
-        self._teams_list.set_margin_bottom(8)
-        self._teams_list.set_margin_start(8)
-        self._teams_list.set_margin_end(8)
+        self._teams_list.set_margin_top(SPACE_S)
+        self._teams_list.set_margin_bottom(SPACE_S)
+        self._teams_list.set_margin_start(SPACE_S)
+        self._teams_list.set_margin_end(SPACE_S)
+        # Never scroll sideways: long team/channel names ellipsize instead.
         teams_scroll = Gtk.ScrolledWindow(
-            vexpand=True, hexpand=True, child=self._teams_list)
+            vexpand=True, hexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
+            child=self._teams_list)
 
         refresh = Gtk.Button(icon_name="view-refresh-symbolic",
                              tooltip_text=_("Refresh"))
         refresh.add_css_class("flat")
         refresh.connect("clicked", lambda *_a: self._reload())
+        # Default title (the page's, in the standard bold style) and no back
+        # button — on a narrow window the account header already has one.
         side_header = Adw.HeaderBar(
             show_start_title_buttons=False, show_end_title_buttons=False,
-            title_widget=Gtk.Label(label=_("Teams")))
+            show_back_button=False)
         side_header.pack_end(refresh)
         side_tb = Adw.ToolbarView()
         side_tb.add_top_bar(side_header)
@@ -298,21 +307,23 @@ class TeamsView(Adw.Bin):
         # Teams sidebar.
         self._section_dd = Gtk.DropDown.new_from_strings([])
         self._section_dd.set_hexpand(True)
+        ellipsize_dropdown(self._section_dd, _("Section"))
         self._section_dd.connect("notify::selected", self._on_section_selected)
         self._page_dd = Gtk.DropDown.new_from_strings([])
         self._page_dd.set_hexpand(True)
+        ellipsize_dropdown(self._page_dd, _("Page"))
         self._page_dd.connect("notify::selected", self._on_page_selected)
         self._suppress_page_dd = False
         new_page_btn = Gtk.Button(icon_name="document-new-symbolic",
                                   tooltip_text=_("New page"))
         new_page_btn.add_css_class("flat")
         new_page_btn.connect("clicked", lambda *_a: self._new_page())
-        self._notes_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
-                                 margin_top=8, margin_bottom=8,
-                                 margin_start=12, margin_end=12)
-        self._notes_bar.append(Gtk.Label(label=_("Section")))
+        # No "Section"/"Page" captions (tooltips + accessible labels instead):
+        # with them the bar didn't fit a phone-width window.
+        self._notes_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=SPACE_S,
+                                 margin_top=SPACE_S, margin_bottom=SPACE_S,
+                                 margin_start=SPACE_M, margin_end=SPACE_M)
         self._notes_bar.append(self._section_dd)
-        self._notes_bar.append(Gtk.Label(label=_("Page")))
         self._notes_bar.append(self._page_dd)
         self._notes_bar.append(new_page_btn)
 
@@ -345,7 +356,7 @@ class TeamsView(Adw.Bin):
         return build_account_client(self._window.get_application(), self._account)
 
     def _reload(self) -> None:
-        self._cache.invalidate(prefix=self._account.id)
+        self._cache.invalidate(prefix=f"{self._account.id}:")  # ":" — never microsoft-10
         self._loaded_channels.clear()
         self._notes_loaded_for = ""
         self._load_teams()
@@ -378,7 +389,7 @@ class TeamsView(Adw.Bin):
             clear_listbox(self._teams_list)
             if is_scope_error(error):
                 self._teams_list.append(action_row(
-                    _TEAMS_SCOPE_HINT, _("Re-sign in"),
+                    _TEAMS_SCOPE_HINT, _("Sign In Again"),
                     lambda: self._window.sign_in_account(self._account)))
             else:
                 self._teams_list.append(self._message_row(
@@ -426,14 +437,25 @@ class TeamsView(Adw.Bin):
             except Exception:  # noqa: BLE001 - already removed by cache path
                 pass
             if error is not None:
+                if cached is not None:
+                    return False  # cached channels already shown — keep them
                 msg = (SCOPE_HINT if is_scope_error(error)
                        else self._unavailable_text(error))
+                # Replace (not stack) the error row: every failed collapse +
+                # re-expand used to add another one.
+                old = getattr(row, "_cloudy_err_row", None)
+                if old is not None:
+                    row.remove(old)
                 err_row = Adw.ActionRow(title=esc(msg))
                 err_row.add_css_class("dim-label")
                 row.add_row(err_row)
-                # cached path may have rendered already; avoid duplicate channels
-                self._loaded_channels.discard(team["id"])
+                row._cloudy_err_row = err_row
+                self._loaded_channels.discard(team["id"])  # retry on re-expand
                 return False
+            old = getattr(row, "_cloudy_err_row", None)
+            if old is not None:
+                row.remove(old)
+                row._cloudy_err_row = None
             self._cache.set(f"{self._account.id}:channels:{team['id']}", result)
             self._render_channels(team, row, result)
             return False
@@ -472,7 +494,6 @@ class TeamsView(Adw.Bin):
     def _open_channel(self, team, channel) -> None:
         if channel["id"] != self._channel_id:
             self._image_cache = {}  # drop the previous channel's decoded images
-            self._conv_loading = False
         self._team_id = team["id"]
         self._team_name = team["name"]
         self._channel_id = channel["id"]
@@ -652,11 +673,17 @@ class TeamsView(Adw.Bin):
     def _on_conversation(self, channel_id, result, error) -> bool:
         if channel_id != self._channel_id:
             return False  # the user moved on to another channel
+        if error is not None and self._cached_posts():
+            # A background revalidate failed while cached posts are on screen:
+            # keep them (like Calendar's _has_data) and just report it.
+            self._window.add_toast(
+                _("Couldn't refresh posts: %s") % friendly_error(error))
+            return False
         if error is not None:
             self._clear_box(self._conv_box)
             if is_scope_error(error):
                 self._conv_box.append(action_row(
-                    _TEAMS_SCOPE_HINT, _("Re-sign in"),
+                    _TEAMS_SCOPE_HINT, _("Sign In Again"),
                     lambda: self._window.sign_in_account(self._account)))
             else:
                 self._conv_box.append(status_page(
@@ -743,19 +770,20 @@ class TeamsView(Adw.Bin):
         render, so appending is enough — no removal bookkeeping)."""
         if not self._conv_tokens.get(self._channel_id):
             return
+        loading = self._conv_loading == self._channel_id
         btn = Gtk.Button(
-            label=_("Loading…") if self._conv_loading
-            else _("Load older messages"),
-            halign=Gtk.Align.CENTER, sensitive=not self._conv_loading)
+            label=_("Loading…") if loading else _("Load older messages"),
+            halign=Gtk.Align.CENTER, sensitive=not loading)
         btn.add_css_class("flat")
         btn.connect("clicked", lambda *_a: self._load_older_posts())
         self._conv_box.append(btn)
 
     def _load_older_posts(self) -> None:
         token = self._conv_tokens.get(self._channel_id)
-        if not token or self._conv_loading or not self._channel_id:
+        if (not token or not self._channel_id
+                or self._conv_loading == self._channel_id):
             return
-        self._conv_loading = True
+        self._conv_loading = self._channel_id
         team_id, channel_id = self._team_id, self._channel_id
 
         def work():
@@ -766,7 +794,8 @@ class TeamsView(Adw.Bin):
                   lambda res, err: self._on_older_posts(channel_id, res, err))
 
     def _on_older_posts(self, channel_id, result, error) -> bool:
-        self._conv_loading = False
+        if self._conv_loading == channel_id:
+            self._conv_loading = None
         if error is not None or channel_id != self._channel_id:
             if error is not None:
                 self._window.add_toast(
@@ -1292,7 +1321,7 @@ class TeamsView(Adw.Bin):
         title.add_css_class("title-3")
         toolbar.append(title)
         if page.get("web_url"):
-            open_btn = Gtk.Button(icon_name="external-link-symbolic",
+            open_btn = Gtk.Button(icon_name="adw-external-link-symbolic",
                                  tooltip_text=_("Open in OneNote"))
             open_btn.add_css_class("flat")
             open_btn.connect("clicked",
@@ -1374,12 +1403,11 @@ class TeamsView(Adw.Bin):
     def _note_label(self, *, markup: str = "", text: str = "") -> Gtk.Label:
         label = Gtk.Label(xalign=0, wrap=True, selectable=True, hexpand=True)
         label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        if markup:
-            try:
-                label.set_markup(markup)
-                label.connect("activate-link", self._on_link_activated)
-            except Exception:  # noqa: BLE001 - bad markup → plain text
-                label.set_text(text)
+        # set_markup never raises on bad markup (it g_warns and blanks the
+        # label), so validate first and fall back to plain text.
+        if markup and self._valid_markup(markup):
+            label.set_markup(markup)
+            label.connect("activate-link", self._on_link_activated)
         else:
             label.set_text(text)
         label.add_css_class("body")
@@ -1422,13 +1450,10 @@ class TeamsView(Adw.Bin):
     def _on_note_saved(self, team_id: str, section_id: str) -> None:
         """A NoteEditorWindow saved successfully: refresh the section on
         screen only if it is still the one saved into — never yank the Notes
-        pane out from under a user who navigated away mid-save. Notes reads
-        aren't cached today (every open refetches), so the far branch's
-        invalidation is a no-op safety net for a future page cache."""
+        pane out from under a user who navigated away mid-save. (Notes reads
+        aren't cached — every open refetches — so nothing else to drop.)"""
         if team_id == self._team_id and section_id == self._section_id:
             self._load_pages()
-        else:
-            self._cache.invalidate(prefix=f"{self._account.id}:notepages")
 
     # ------------------------------------------------------------------ #
     # Small shared widgets

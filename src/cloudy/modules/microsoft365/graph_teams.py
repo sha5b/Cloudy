@@ -10,6 +10,7 @@ import re
 import urllib.error
 import urllib.parse  # used explicitly (urlsplit); don't rely on side-effect imports
 import urllib.request
+from gettext import gettext as _
 
 from .graph_http import _REACTIONS, BASE_URL, GraphError, _StripAuthOnRedirect
 
@@ -263,7 +264,7 @@ class GraphTeamsMixin:
             with opener.open(req, timeout=30) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            raise GraphError(f"{exc.code}: couldn't fetch image") from exc
+            raise GraphError(f"{exc.code}: " + _("Couldn't fetch the image.")) from exc
 
     def create_note_page(self, team_id: str, section_id: str, title: str,
                          body_html: str) -> dict:

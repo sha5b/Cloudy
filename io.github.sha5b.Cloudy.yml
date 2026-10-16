@@ -19,20 +19,19 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
-  # The sync/mount daemons and the Nautilus extension run on the HOST; the app
-  # talks to them over the session bus. An app already owns its own ID, so no
-  # --talk-name for io.github.sha5b.Cloudy is needed here.
   # rclone FUSE mounts must run on the HOST (a mount made inside the sandbox is
   # invisible to the host file manager), so the app spawns rclone via
   # flatpak-spawn --host. This is a broad permission (host command execution);
   # it is required for host-visible network drives.
   - --talk-name=org.freedesktop.Flatpak
-  # Share the real host dirs the mounts + Nautilus sidebar bookmark live in, so
+  # Desktop idle time (GetIdletime only) so the published Teams presence turns
+  # Away after ~5 min without input. Without it presence falls back to "time
+  # since a Cloudy window was focused".
+  - --talk-name=org.gnome.Mutter.IdleMonitor
+  # Share the real host dirs the mounts + file-manager sidebar bookmark live in, so
   # host-side rclone mounts there and the host file manager shows the drive.
   - --filesystem=~/.local/share/cloudy:create
   - --filesystem=~/.config/gtk-3.0:create
-  # So the app can install its host Nautilus extension on first run.
-  - --filesystem=~/.local/share/nautilus-python/extensions:create
   # Read-only peek at rclone's VFS cache metadata (host-side daemon writes it):
   # lets the Files view show per-drive "Uploading N… / Synced" from the Dirty
   # flags. Read-only — we never write here and never override rclone's cache dir

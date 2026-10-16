@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later
+     SPDX-FileCopyrightText: 2026 Shahab Nedaei
+     "Chat" tab: two speech bubbles, the back one separated by a 1 px gap.
+     One colour, no opacity (GTK recolours symbolic icons). -->
+  <path fill="#222" d="M3 1C1.9 1 1 1.9 1 3v5c0 1.1.9 2 2 2v2.5L5.5 10H9c1.1 0 2-.9 2-2V3c0-1.1-.9-2-2-2z"/>
+  <path fill="#222" d="M12 5h1c1.1 0 2 .9 2 2v3c0 1.1-.9 2-2 2v2.5L10.5 12H8c-.55 0-1-.45-1-1h2c1.66 0 3-1.34 3-3z"/>
+</svg>

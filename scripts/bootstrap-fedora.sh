@@ -10,15 +10,15 @@
 # virtualenv instead; run `make venv` for that (no root needed).
 #
 #   dnf  (root, here)   gtk4/libadwaita/glib headers, glib-compile-resources,
-#                       python3-gobject, appstream validators, rclone, Nautilus
-#                       bindings, flatpak runtimes
+#                       python3-gobject, appstream validators, rclone,
+#                       flatpak runtimes
 #   uv   (`make venv`)  meson, ninja, ruff, msal, Pillow
 #
 # `make bootstrap` runs this and then `make venv`. Safe to re-run.
 #
 # Usage:
 #   ./scripts/bootstrap-fedora.sh             # build toolchain + GTK libs
-#   ./scripts/bootstrap-fedora.sh --backends  # also OneDrive/rclone/nautilus-python
+#   ./scripts/bootstrap-fedora.sh --backends  # also OneDrive/rclone
 #   ./scripts/bootstrap-fedora.sh --flatpak   # also GNOME 50 Flatpak runtime+SDK
 #   ./scripts/bootstrap-fedora.sh --all       # everything
 
@@ -56,8 +56,8 @@ sudo dnf install -y \
 
 # --- Host backends (run outside the Flatpak sandbox) -------------------------
 if [[ "$WANT_BACKENDS" == 1 ]]; then
-  log "Installing host backends (OneDrive client, rclone, nautilus-python)"
-  sudo dnf install -y onedrive rclone nautilus-python || {
+  log "Installing host backends (OneDrive client, rclone)"
+  sudo dnf install -y onedrive rclone || {
     echo "Note: some backends may need a COPR (e.g. onedriver). See docs/BUILDING.md" >&2
   }
 fi

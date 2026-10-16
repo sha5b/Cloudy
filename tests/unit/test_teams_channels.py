@@ -488,7 +488,7 @@ class TestNoteEditorWindow(unittest.TestCase):
     def test_new_page_creates_in_captured_section(self):
         view = self._view()
         win = self._edit(view, None, "")
-        self.assertEqual(win.get_title(), "New page")
+        self.assertEqual(win.get_title(), "New Page")
         view._section_id = "s2"  # navigated away before saving
         client = unittest.mock.Mock()
         with unittest.mock.patch(

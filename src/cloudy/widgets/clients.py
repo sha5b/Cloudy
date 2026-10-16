@@ -38,3 +38,20 @@ def build_account_client(app, account):
     client = _build_client(app, account)
     app.set_account_client(account, client)
     return client
+
+
+def client_class_for(account):
+    """The client *class* an account would get, for capability probing
+    (``hasattr(cls, "list_directory_page")``) without building auth state or
+    touching the network. ``None`` when it can't be imported (e.g. msal
+    missing in a minimal build), which callers treat as "offer everything"."""
+    try:
+        if account.provider == "google":
+            from ..modules.gmail.google_client import GoogleClient
+
+            return GoogleClient
+        from ..modules.microsoft365.graph import GraphClient
+
+        return GraphClient
+    except Exception:  # noqa: BLE001 - probing is best-effort
+        return None

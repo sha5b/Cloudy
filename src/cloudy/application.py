@@ -64,6 +64,12 @@ class CloudyApplication(Adw.Application):
 
         self.notifier = NotificationManager(self)
 
+        # Publishes the user's own Teams presence (Available/Away) while
+        # Cloudy runs; cleared on quit (core/presence.py).
+        from .core.presence import PresencePublisher
+
+        self.presence = PresencePublisher(self)
+
         self._setup_actions()
 
     @staticmethod
@@ -171,62 +177,6 @@ class CloudyApplication(Adw.Application):
             self.set_accels_for_action(f"app.{name}", accels)
 
     # -- GApplication lifecycle ------------------------------------------
-    def do_dbus_register(self, connection, object_path):
-        # Register the sync-status service on the app's own bus name so the
-        # host Nautilus extension can query emblems / issue commands.
-        if not Adw.Application.do_dbus_register(self, connection, object_path):
-            return False
-        try:
-            from .core.dbus_service import SyncStatusService
-            from .modules.microsoft365.mounts import mount_root
-
-            self._sync_service = SyncStatusService(
-                connection, mount_root(), share_link_fn=self._create_share_link)
-            self._sync_service.publish()
-        except Exception as exc:  # noqa: BLE001 - never block startup on the bus
-            print(f"[dbus] sync service not published: {exc}")
-        return True
-
-    def _create_share_link(self, path: str, editable: bool) -> str:
-        """Map a local mount path to its owning account and create a real Graph
-        sharing link (a SharePoint/OneDrive web URL) for the Nautilus "Copy share
-        link" action. Called off the main loop by the D-Bus service, so the
-        network round-trips here don't block the UI. Returns "" on any failure
-        (unknown path, no matching account, Graph error) so the extension copies
-        nothing rather than a bogus value."""
-        import os
-
-        from .modules.microsoft365.mounts import load_mount_records
-
-        target = os.path.normpath(os.path.expanduser(path))
-        account_id = ""
-        for rec in load_mount_records():
-            mp = rec.get("mountpoint")
-            if not mp:
-                continue
-            mp = os.path.normpath(mp)
-            if target == mp or target.startswith(mp + os.sep):
-                account_id = rec.get("account_id", "")
-                break
-
-        account = self.registry.get(account_id) if account_id else None
-        if account is None:  # unknown path → can't attribute it to an account
-            return ""
-        if account.provider != "microsoft":
-            return ""  # share links are a Microsoft 365 (OneDrive/SharePoint) feature
-
-        from .modules.microsoft365.files import OneDriveFiles
-        from .widgets.graph_helper import build_graph_client
-
-        graph = build_graph_client(self, account)
-        return OneDriveFiles(graph).create_share_link(path, editable=editable) or ""
-
-    def do_dbus_unregister(self, connection, object_path):
-        service = getattr(self, "_sync_service", None)
-        if service is not None:
-            service.unpublish()
-        Adw.Application.do_dbus_unregister(self, connection, object_path)
-
     def _on_eds_publish_enabled_changed(self, settings, _key) -> None:
         """When the EDS mirror is disabled, wipe the Cloudy calendar so stale
         events don't linger in GNOME Calendar. Re-enabling is handled by the
@@ -243,11 +193,19 @@ class CloudyApplication(Adw.Application):
     def do_startup(self):
         Adw.Application.do_startup(self)
         self._load_styles()
+        self._follow_color_scheme()
         # Discover modules now; activation happens per user settings.
         self.engine.discover()
         self._provision_backends()
 
     def do_shutdown(self):
+        # End the Teams presence session first (bounded: ~2 s at most), so
+        # colleagues don't keep seeing a stale "Available" after quit.
+        if getattr(self, "presence", None) is not None:
+            try:
+                self.presence.shutdown()
+            except Exception:  # noqa: BLE001 - never block shutdown
+                pass
         # Stop background timers so they don't outlive the app.
         if hasattr(self, "notifier") and self.notifier is not None:
             try:
@@ -270,6 +228,23 @@ class CloudyApplication(Adw.Application):
         except Exception:  # noqa: BLE001 - never block shutdown on the cache
             pass
         Adw.Application.do_shutdown(self)
+
+    def _follow_color_scheme(self) -> None:
+        """Keep the system app icon on the logo variant that matches the
+        colour scheme (dark sheep on light, light sheep on dark). Writing the
+        icon files is disk I/O, so it runs off the GTK thread."""
+        style = Adw.StyleManager.get_default()
+
+        def sync(*_args):
+            from .core.theme_icon import sync_system_icon
+
+            dark = style.get_dark()
+            threading.Thread(
+                target=sync_system_icon, args=(self.application_id, dark),
+                daemon=True).start()
+
+        style.connect("notify::dark", sync)
+        sync()
 
     def _load_styles(self) -> None:
         """Load the app stylesheet (widgets/metrics.py holds the matching
@@ -297,19 +272,14 @@ class CloudyApplication(Adw.Application):
             try:
                 from .core.provisioner import (
                     ensure_rclone,
-                    set_host_nautilus_extension,
+                    remove_legacy_nautilus_extension,
                 )
 
-                ensure_rclone(log=lambda m: print(f"[provision] {m}"))
-                # Install/remove the host Nautilus extension to match the
-                # user's toggle (default on).
-                enabled = True
-                try:
-                    enabled = self.settings.get_boolean("nautilus-extension-enabled")
-                except Exception:  # noqa: BLE001 - never block startup on settings
-                    pass
-                set_host_nautilus_extension(
-                    enabled, log=lambda m: print(f"[provision] {m}"))
+                log = lambda m: print(f"[provision] {m}")  # noqa: E731
+                ensure_rclone(log=log)
+                # The Nautilus extension was dropped; clear a per-user copy an
+                # older release installed so it stops querying a gone service.
+                remove_legacy_nautilus_extension(log=log)
             except Exception as exc:  # noqa: BLE001 - never block startup
                 print(f"[provision] rclone not provisioned: {exc}")
 
@@ -329,8 +299,9 @@ class CloudyApplication(Adw.Application):
             self._sync_started = True
             self.sync_manager.start()
             self.notifier.start()
+            self.presence.start()
             # One shared, event-driven view of what is mounted. Everything else
-            # (Files tab, Dashboard, the Nautilus D-Bus service) reads its
+            # (Files tab, Dashboard) reads its
             # snapshot instead of probing the system itself.
             from .core.mount_state import MountState
 
@@ -463,6 +434,36 @@ class CloudyApplication(Adw.Application):
                 path = gfile.get_path()
                 if path and path.lower().endswith(".ics"):
                     window.open_event_from_ics(path)
+                elif path and path.lower().endswith(".eml"):
+                    self._open_eml(window, path)
+
+    def _open_eml(self, window, path: str) -> None:
+        """Show a saved email (``.eml``) in the reader window. The file may sit
+        on a cloud mount, so it's read and parsed off the GTK thread; its
+        attachments carry their bytes, so no account is needed."""
+        from pathlib import Path
+
+        from .widgets.message_view import parse_eml
+        from .widgets.message_window import MessageWindow
+
+        def work():
+            return parse_eml(Path(path).read_bytes())
+
+        def done(message, error):
+            if error:
+                window.add_toast(_("Couldn't open %s: %s") % (Path(path).name, error))
+            else:
+                MessageWindow(window, None, None, message=message).present()
+            return False
+
+        def worker():
+            try:
+                result, err = work(), None
+            except Exception as exc:  # noqa: BLE001 - surfaced as a toast
+                result, err = None, str(exc)
+            GLib.idle_add(done, result, err)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # -- Action handlers --------------------------------------------------
     def _on_notify_open_mail(self, _action, param):
@@ -567,9 +568,12 @@ class CloudyApplication(Adw.Application):
         dialog.present(window)
 
     def _on_about(self, *_args):
+        from .core import theme_icon
+
         about = Adw.AboutDialog(
             application_name=_("Cloudy"),
-            application_icon=self.application_id,
+            application_icon=theme_icon.icon_name(
+                self.application_id, Adw.StyleManager.get_default().get_dark()),
             developer_name=_("Shahab Nedaei"),
             version=self.version,
             license_type=Gtk.License.GPL_3_0_OR_LATER,

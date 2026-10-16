@@ -30,6 +30,9 @@ class ImageWindow(Adw.Window):
         # dialogs and hides minimize/maximize. As an independent toplevel it can
         # be parked, resized or minimized while the main window stays usable.
         super().__init__(modal=False)
+        app = parent.get_application() if hasattr(parent, "get_application") else None
+        if app is not None:
+            self.set_application(app)
         self._parent = parent
         self._data = data
         self._name = name or "image"
@@ -58,6 +61,20 @@ class ImageWindow(Adw.Window):
         zoom_box.append(zoom_in)
         header.pack_start(zoom_box)
         header.pack_end(save)
+
+        # Viewer keys: Escape closes (nothing to lose here), Ctrl +/-/0 zoom.
+        keys = Gtk.ShortcutController(scope=Gtk.ShortcutScope.MANAGED)
+        for trigger, callback in (
+                ("Escape", lambda: self.close()),
+                ("<Control>plus|<Control>equal|<Control>KP_Add",
+                 lambda: self._zoom(out=False)),
+                ("<Control>minus|<Control>KP_Subtract", lambda: self._zoom(out=True)),
+                ("<Control>0", lambda: self._set_scale(None))):
+            keys.add_shortcut(Gtk.Shortcut(
+                trigger=Gtk.ShortcutTrigger.parse_string(trigger),
+                action=Gtk.CallbackAction.new(
+                    lambda *_a, cb=callback: (cb(), True)[1])))
+        self.add_controller(keys)
 
         self._pic = Gtk.Picture(hexpand=True, vexpand=True)
         self._pic.set_content_fit(Gtk.ContentFit.CONTAIN)
@@ -144,8 +161,9 @@ class ImageWindow(Adw.Window):
 
     def _toast(self, message: str) -> None:
         """Best-effort toast on the parent window or as a fallback print."""
-        app = self._parent.get_application() if self._parent else None
-        win = app.props.active_window if app else None
+        # The parent (main window) carries the toast overlay; active_window
+        # is usually THIS viewer, which has none.
+        win = self._parent
         if win is not None and hasattr(win, "add_toast"):
             win.add_toast(message)
         else:

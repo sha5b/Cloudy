@@ -71,8 +71,6 @@ same**, so this migration is internal.
 4. Persist non-secret settings in GSettings (extend the gschema).
 5. Provide a `preferences_page()` returning an `Adw.PreferencesPage`.
 6. Add any user-visible strings to `po/POTFILES.in`.
-7. If the module supervises a host daemon, expose its status via
-   `core.dbus_service` so the Nautilus extension can reflect it.
 
 ## The Microsoft 365 module specifically
 

@@ -87,5 +87,46 @@ class TestActivityLoadGuard(unittest.TestCase):
         self.assertNotIsInstance(view.get_child(), Adw.StatusPage)
 
 
+@_skip
+class TestFeedLogic(unittest.TestCase):
+    def test_live_reads_naive_times_as_local(self):
+        from datetime import datetime, timedelta
+        now = datetime.now()  # naive LOCAL wall-clock, as the providers send
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        start = (now - timedelta(minutes=5)).strftime(fmt)
+        end = (now + timedelta(minutes=5)).strftime(fmt)
+        self.assertTrue(activity_view._is_live(start, end, False))
+        self.assertFalse(activity_view._is_live(start, end, True))
+
+    def test_order_recent_desc_upcoming_asc_and_drops_ended(self):
+        from datetime import datetime, timedelta
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        now = datetime.now()
+
+        def at(days):
+            return (now + timedelta(days=days)).strftime(fmt)
+
+        items = [
+            {"kind": "mail", "id": "old", "when": at(-2)},
+            {"kind": "mail", "id": "new", "when": at(-1)},
+            {"kind": "event", "id": "far", "when": at(10), "end": at(10.1)},
+            {"kind": "event", "id": "soon", "when": at(1), "end": at(1.1)},
+            {"kind": "event", "id": "over", "when": at(-1), "end": at(-0.9)},
+        ]
+        ids = [it["id"] for it in activity_view._order_feed(items)]
+        self.assertEqual(ids, ["new", "old", "soon", "far"])
+
+    def test_events_do_not_crowd_out_mail(self):
+        from datetime import datetime, timedelta
+        fmt = "%Y-%m-%dT%H:%M:%S"
+        now = datetime.now()
+        events = [{"kind": "event", "id": f"e{i}",
+                   "when": (now + timedelta(hours=i + 1)).strftime(fmt)}
+                  for i in range(5)]
+        mail = [{"kind": "mail", "id": "m", "when": now.strftime(fmt)}]
+        out = activity_view._order_feed(events + mail, cap=3)
+        self.assertIn("m", [it["id"] for it in out])
+
+
 if __name__ == "__main__":
     unittest.main()

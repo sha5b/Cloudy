@@ -62,10 +62,11 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
 
     <key name="default-sync-type" type="s">
       <default>'stream'</default>
-      <summary>Default file sync type used when an account enables file sync</summary>
+      <summary>Unused (kept for compatibility)</summary>
       <description>
-        'stream' mounts libraries on demand (no local copy); 'full' keeps a
-        two-way synced offline copy on disk.
+        Formerly gated the per-account “Sync files offline” switch. Nothing
+        reads it any more: offline sync is controlled by offline-sync-enabled
+        plus each account's own switch.
       </description>
       <choices>
         <choice value='stream'/>
@@ -150,8 +151,8 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
       <default>false</default>
       <summary>Keep running in the background when the window is closed</summary>
       <description>
-        When on, closing the window hides it and Cloudy keeps running (tray /
-        Background Apps); use Quit to exit fully.
+        When on, closing the window hides it and Cloudy keeps running (shown
+        under Background Apps); use Quit (Ctrl+Q) to exit fully.
       </description>
     </key>
 
@@ -161,16 +162,6 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
       <description>
         Mirrors your Cloudy calendar events into a local "Cloudy" calendar so
         they show in the GNOME top-bar calendar. Best-effort; requires EDS.
-      </description>
-    </key>
-
-    <key name="nautilus-extension-enabled" type="b">
-      <default>true</default>
-      <summary>Show Cloudy mounts and sync status in the GNOME Files sidebar</summary>
-      <description>
-        When on, the host Nautilus extension is installed so Cloudy's mounted
-        drives and sync emblems appear in GNOME Files. Turning it off removes the
-        per-user extension. Restart Files for the change to take effect.
       </description>
     </key>
 

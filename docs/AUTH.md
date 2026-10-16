@@ -30,6 +30,45 @@ Tokens are stored via **libsecret**, never in plaintext.
    - Mail/Calendar/Contacts: `Mail.ReadWrite`, `Calendars.ReadWrite`,
      `Contacts.ReadWrite`
    - Chat (Teams, work/school accounts): `Chat.ReadWrite`
+   - Presence (work/school): `Presence.Read.All` (colleagues' dots + your
+     own status) and `Presence.ReadWrite` (publish your own presence session
+     so others see you Available/Away while only Cloudy runs, plus the manual
+     status picker). `Presence.ReadWrite` is a delegated user-consentable
+     scope (no admin consent by default); a tenant whose consent policy
+     restricts user consent will need an admin to approve it. Accounts
+     signed in before it was added keep working (reading is unaffected) and
+     the Chat status menu offers **Re-sign in** to grant it.
+   - Mailbox settings: `MailboxSettings.ReadWrite` — automatic replies (out
+     of office) and inbox rules (incl. **Block Sender** → Junk Email). It is
+     delegated and **user-consentable by default**, but a tenant whose consent
+     policy restricts user consent needs an admin to approve it (the Rules /
+     Automatic Replies windows then show **Sign In Again** and nothing else
+     breaks). Bundled with `Presence.ReadWrite` in **one** re-consent.
+   - Organisation directory: `User.ReadBasic.All` — the Contacts window's
+     **Directory** source (the default for work/school accounts): everyone in
+     the tenant via `GET /users` (paged by `@odata.nextLink`), server search
+     via `$search="displayName:…" OR "mail:…"` (`ConsistencyLevel: eventual`
+     + `$count=true`), directory photos (`/users/{id}/photo/$value`), and
+     extra hits in the To-field search. Why this scope: the personal
+     `/me/contacts` folder is empty for most work accounts and `/me/people`
+     only lists people you're "relevant" to, so without it Contacts looked
+     empty. It is delegated and **user-consentable by default** (basic
+     profile: name, mail, UPN, job title, phones, office). `department` and
+     other extended properties may need `User.Read.All`, which Cloudy does
+     **not** request — when Graph refuses the extended `$select` with 403
+     the client retries with the default property set and shows whatever
+     comes back. Bundled into the same re-consent as `Presence.ReadWrite` /
+     `MailboxSettings.ReadWrite`; until then the Directory source shows
+     **Sign In Again** and the other sources keep working.
+   - Contacts window's other sources + directory search use scopes already
+     granted: `Contacts.ReadWrite` (**My Contacts** + contact folders),
+     `People.Read` (**Frequent** — `/me/people`, relevance-ranked — and the
+     `/me/people?$search=` live recipient search), `Group.ReadWrite.All`
+     (expanding a distribution list into its members).
+   - Also requested (see `core/auth/msal_graph.py` for the full list):
+     `Mail.Send`, shared-mailbox scopes, `People.Read`, `Team.ReadBasic.All`,
+     `Group.ReadWrite.All`, `User.ReadBasic.All`, channel scopes,
+     `Notes.ReadWrite.All`/`Notes.Create`.
    - Always: `User.Read`, `offline_access`, `openid`, `profile`
 
    All scopes are requested **up front in one consent**, so adding a capability
@@ -90,7 +129,20 @@ One-time setup for the project maintainer:
 3. Scopes (all requested up front, in one consent):
    - Mail: `gmail.modify`, `gmail.send`
    - Calendar: `calendar.events`
-   - Contacts (autocomplete): `contacts.readonly`, `contacts.other.readonly`
+   - Contacts: `contacts` (read/write — the Contacts window's **My
+     Contacts** creates, edits and deletes contacts and groups; it replaced
+     `contacts.readonly`), `contacts.other.readonly` (auto-saved "other
+     contacts": the **Other Contacts** source — the default for consumer
+     Gmail — and autocomplete)
+   - Directory: `directory.readonly` — the Contacts window's **Directory**
+     source for **Workspace** accounts (its default there):
+     `people:listDirectoryPeople` / `searchDirectoryPeople` with
+     `sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE`, plus live colleague
+     search in To/Cc/Bcc. Consumer Gmail has no directory, so the source
+     isn't offered there and the recipient search returns nothing.
+   - Mail settings: `gmail.settings.basic` — vacation responder (automatic
+     replies) and filters (rules, Block Sender). A **restricted** scope like
+     `gmail.modify`; `contacts` and `directory.readonly` are **sensitive**.
    - Chat (**Workspace accounts only**): `chat.spaces.readonly`,
      `chat.messages` — these are **restricted** scopes, so Google app
      verification is required before non-test users can consent; on a consumer

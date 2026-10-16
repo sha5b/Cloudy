@@ -1,14 +1,14 @@
 [Desktop Entry]
 Name=Cloudy
 GenericName=Cloud Storage & Mail
+Comment=Use Microsoft 365 and Google files, mail, calendar and chat on your desktop
 # Translators: search keywords, separated by semicolons, not shown to the user
-Comment=Use OneDrive, SharePoint and unified mail on your desktop
-Keywords=OneDrive;SharePoint;Microsoft 365;Cloud;Sync;Mail;Calendar;Files;
+Keywords=OneDrive;SharePoint;Microsoft 365;Teams;Google;Gmail;Drive;Cloud;Sync;Mail;Calendar;Chat;Files;
 Exec=cloudy %U
 Icon=io.github.sha5b.Cloudy
 Terminal=false
 Type=Application
 Categories=GNOME;GTK;Network;FileTransfer;Email;Calendar;
-MimeType=x-scheme-handler/mailto;text/calendar;x-scheme-handler/webcal;
+MimeType=x-scheme-handler/mailto;text/calendar;x-scheme-handler/webcal;message/rfc822;
 StartupNotify=true
 DBusActivatable=true

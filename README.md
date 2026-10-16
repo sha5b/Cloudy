@@ -9,7 +9,7 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
 
 # Cloudy
 
-**Microsoft 365 and Google — OneDrive, SharePoint, mail and calendar — in one GNOME-native window.**
+**Microsoft 365 and Google — files, mail, calendar and chat — in one GNOME-native window.**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](COPYING)
 ![Platform](https://img.shields.io/badge/Fedora%2044-GNOME%2050-3584e4)
@@ -24,8 +24,8 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
 
 A native **GTK4 / Libadwaita** super-app for Fedora that brings **Microsoft 365**
 (OneDrive + Teams/SharePoint, Mail, Calendar, Chat, Teams channels + OneNote) and
-**Google** (Gmail, Calendar, Drive, Chat) into one window — with file-manager
-(Nautilus) integration, live network-drive mounts, and a unified,
+**Google** (Gmail, Calendar, Drive, Chat) into one window — with live network-drive mounts that show up in the
+file-manager sidebar, and a unified,
 provider-agnostic **mail + calendar + chat** surface.
 
 Cloudy does **not** reinvent sync engines. It *orchestrates* proven backends —
@@ -47,35 +47,64 @@ mail, calendar & chat — behind one adaptive UI.
 - **Microsoft 365** (OneDrive + Teams/SharePoint libraries) and **Google**
   (Gmail, Calendar, My Drive) accounts side by side.
 - **Files** as live `rclone` FUSE mounts — two-way network drives that appear in
-  GNOME Files and an in-app browser (not synced copies), with right-click
-  OneDrive / SharePoint share links and optional offline sync.
-- **Mail**: read (HTML), compose, reply/reply-all (keeping the quoted thread),
-  forward with full fidelity, large attachments, nested folders, with
-  **Me / Teams / Shared** mailbox sources and contacts autocomplete. **Meeting
-  invitations** render an invite card with **Accept / Tentative / Decline**
-  and a Join link — answering updates the organizer's tracking.
-- **Calendar**: month grid + agenda across your default **and secondary**
-  calendars, event detail with an attendee response tracker, **create / edit /
-  delete** events + RSVP, and a badge + notification for **invitations you
-  haven't answered yet**.
+  the file-manager sidebar and an in-app browser (not synced copies). A drive
+  you mount **stays mounted until you unmount it**, even after Cloudy quits;
+  startup only brings back drives that died (reboot, crash). Right-click
+  **Copy Share Link** for OneDrive / SharePoint files, and optional offline sync.
+- **Mail**: read (HTML, remote images blocked until you allow them), compose
+  with rich text, inline images and attachments of any size, drafts that
+  autosave, reply / reply-all / forward that **keep your To/Cc/Bcc/subject
+  edits**, scheduled send (Microsoft), archive / junk / delete with **Undo**,
+  folders you can create / rename / delete, Outlook categories and Gmail
+  labels, server-side search and unread / flagged / attachment filters, a
+  conversation strip in the reader, `.eml` save and open, and
+  **Me / Teams / Shared** mailbox sources. **Meeting invitations** render an
+  invite card with Accept / Tentative / Decline and a Join link. Also:
+  **Group by Conversation** (threaded list with counts), **sort** by date,
+  sender, subject or importance (Microsoft), Outlook's **Focused / Other**
+  inbox with "Move to Focused/Other", **automatic replies** (out of office),
+  **rules / Gmail filters** incl. **Block Sender**, one-click **Unsubscribe**
+  for mailing lists, **Print**, and **rich (HTML) signatures** per account.
+  To/Cc/Bcc suggest from **all your saved contacts** and — as you type — your
+  organisation's **directory** (Microsoft work, Google Workspace).
+- **Contacts** (the header's people button, in its own window): your
+  organisation's **Directory** (Microsoft work, Google Workspace), the people
+  you work with most, people you've emailed, and your saved address book —
+  browse A–Z, search on the server, contact cards with photo, save directory
+  entries to your contacts, create / edit / delete, Outlook contact folders
+  and Google contact groups, and **Email**, **Chat** (Teams) or **New Event**
+  with one click. Pick recipients from it straight from the composer.
+- **Activity** (the header's bell): what needs you — invitations awaiting a
+  reply, @mentions and reactions, live meetings, recent mail and chats — in
+  a side panel, with a badge when something is waiting.
+- **Calendar**: **Day, Work week, Week and Month** views plus an agenda;
+  **drag to reschedule** or resize; recurring events (edit one occurrence or
+  the series); reminders, attendees (required / optional) and **free/busy**
+  for Microsoft work accounts; Teams meeting links; attachments; show-as,
+  private and time-zone options; per-calendar colours and visibility; RSVP
+  with a message or a proposed new time; organizer **Cancel meeting**.
 - **Chat**: a Teams-style messenger for **Teams chats** (work/school Microsoft
-  accounts) and **Google Chat** (Workspace) — 1:1, group and meeting threads,
-  inline images (attach or paste), emoji reactions, @mentions, reply/forward
-  (with **clickable reply quotes** that jump to the original message),
-  edit/delete, multi-select, group create + member management, a **live list**
-  that floats new conversations to the top (with meeting/call chats grouped
-  under their own **Meetings & calls** section), presence dots, and message
-  search.
+  accounts) and **Google Chat** (Workspace) — 1:1, group and meeting threads;
+  send **any file** (drag-and-drop, paste, large uploads with progress);
+  received files as proper chips with preview / open / download; GIFs, code
+  snippets and cards; real **quoted replies**; any-emoji **reactions** (yours
+  highlighted, and a notification when someone reacts to your message);
+  edit / delete, pinned messages, @mentions, rich text, group management,
+  search, and a "new messages ↓" pill that never yanks you away from what
+  you're reading.
+- **Your presence**: while Cloudy runs, colleagues see you **Available** (Away
+  after 5 minutes idle) — no Teams client needed. Set Busy, Do not disturb, Be
+  right back, Appear away or Appear offline from the chat header.
 - **Teams** (Microsoft work/school): pick a **team** to browse its **channels**,
-  then read a channel's **posts** with threaded replies (and post / reply), or
-  open its **Notes** tab — the team's **OneNote** notebook, with sections and
-  pages you can read (text + inline images) and **create or edit**.
-- **Dashboard**: an at-a-glance overview across every account — upcoming events,
-  recent mail, file changes, pinned mailboxes/calendars, and an **Activity** feed
-  of recent **chats** and the latest posts in **channels you star** (★ in the
-  Chat / Teams headers).
-- **Desktop integration**: system `mailto:` / `.ics` handler, new-mail/event
-  notifications, and a Nautilus extension for status emblems.
+  read and post in threads, or open its **Notes** tab — the team's **OneNote**
+  notebook, with sections and pages you can read and edit.
+- **Overview**: an at-a-glance dashboard across every account — upcoming
+  events, recent mail, file changes, pinned mailboxes/calendars, and an
+  **Activity** feed of recent chats and starred channels.
+- **Adaptive**: works from phone width (360 px) to a wide desktop; the app
+  icon follows the system light/dark style.
+- **Desktop integration**: system `mailto:` / `.ics` / `.eml` handler and
+  notifications (with Do Not Disturb, quiet hours and per-chat mute).
 - **Secrets** stored via **libsecret** — never plaintext. No telemetry; the
   committed repo ships zero credentials.
 

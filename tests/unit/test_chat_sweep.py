@@ -135,10 +135,25 @@ class FakeChatClient:
         self.reactions = []
         self.unsets = []
         self.fail_unset = False
+        self.fail_set = False
+        self.fail_html = False
+        self.uploads = []
+        self.upload_sources = []
+        self.html_sends = []
+        self.html_edits = []
+        self.fail_reply = False
+        self.pins = {}
+        self.pinned = []
+        self.hidden = []
+        self.left = []
         self.deleted = []
         self.edits = []
         self.sends = []
         self.fail_send = False
+        self.fetched = []
+        self.blobs = {}
+        self.share_downloads = []
+        self.share_thumbs = []
         self._next = 0
 
     def _new_id(self):
@@ -172,11 +187,16 @@ class FakeChatClient:
         return {"id": mid}
 
     def send_chat_html(self, chat_id, content_html, mentions=None,
-                       images=None, file_attachments=None):
-        if self.fail_send:
+                       images=None, file_attachments=None, reply_to=None):
+        if self.fail_send or self.fail_html:
             raise RuntimeError("Graph 503 (fake)")
+        if reply_to is not None and self.fail_reply:
+            raise RuntimeError("Graph 400 (fake: reply reference refused)")
         mid = self._new_id()
         self.sends.append((chat_id, content_html))
+        self.html_sends.append({"chat_id": chat_id, "html": content_html,
+                                "images": images, "files": file_attachments,
+                                "reply_to": reply_to})
         return {"id": mid}
 
     def mark_chat_read(self, chat_id):
@@ -192,7 +212,17 @@ class FakeChatClient:
         return list(self.hits)
 
     def set_reaction(self, chat_id, message_id, emoji):
+        if self.fail_set:
+            raise RuntimeError("Graph 403 (fake set)")
         self.reactions.append((chat_id, message_id, emoji))
+
+    def upload_chat_file(self, name, data, ctype, chat_id="", progress=None):
+        self.uploads.append((chat_id, name))
+        self.upload_sources.append(data)
+        if progress is not None:
+            progress(1, 1)
+        return {"id": f"att-{len(self.uploads)}", "name": name,
+                "contentUrl": f"https://files/{name}"}
 
     def unset_reaction(self, chat_id, message_id, emoji):
         if self.fail_unset:
@@ -202,11 +232,48 @@ class FakeChatClient:
     def delete_chat_message(self, chat_id, message_id):
         self.deleted.append((chat_id, message_id))
 
-    def edit_chat_message(self, chat_id, message_id, text):
+    def edit_chat_message(self, chat_id, message_id, text, content_html=None,
+                          mentions=None):
         self.edits.append((chat_id, message_id, text))
+        self.html_edits.append(content_html)
 
     def fetch_bytes(self, url, scopes=None):
+        self.fetched.append(url)
+        if url in self.blobs:
+            return self.blobs[url]
         return _png()
+
+    # -- reference files / pins / hide / leave ---------------------------
+    def download_chat_file(self, url):
+        self.share_downloads.append(url)
+        return b"%PDF-1.4 shared file"
+
+    def chat_file_thumbnail(self, url):
+        self.share_thumbs.append(url)
+        return _png(64)
+
+    def chat_file_info(self, url):
+        return {"name": url.rsplit("/", 1)[-1], "size": 2_500_000, "web_url": url}
+
+    def list_pinned_messages(self, chat_id):
+        return copy.deepcopy(self.pins.get(chat_id, []))
+
+    def pin_chat_message(self, chat_id, message_id):
+        self.pinned.append((chat_id, message_id))
+        msg = next(m for m in self.pages.get(chat_id, []) if m["id"] == message_id)
+        self.pins.setdefault(chat_id, []).insert(
+            0, {"pin_id": f"pin-{message_id}", "message": copy.deepcopy(msg)})
+        return {}
+
+    def unpin_chat_message(self, chat_id, pin_id):
+        self.pins[chat_id] = [p for p in self.pins.get(chat_id, [])
+                              if p["pin_id"] != pin_id]
+
+    def hide_chat(self, chat_id):
+        self.hidden.append(chat_id)
+
+    def leave_chat(self, chat_id):
+        self.left.append(chat_id)
 
 
 class _ChatSweepBase(unittest.TestCase):
@@ -615,6 +682,246 @@ class TestChatThreadSweep(_ChatSweepBase):
         self.view._scroll_to_bottom()
         self.assertTrue(self.view._autoscroll)
         self.assertFalse(self.view._to_bottom_btn.get_visible())
+
+
+@_skip
+class TestChatAuditRegressions(_ChatSweepBase):
+    """Regression guards for the chat cleanup/bugfix pass."""
+
+    def _open(self, chat_id="c1", **seed):
+        self.client.chats_page1 = seed.get("chats") or [_chat("c1", "Ann"),
+                                                        _chat("c2", "Project")]
+        self.client.pages.setdefault("c1", [_msg("m1", "x"), _msg("m2", "y")])
+        self._reload_chats()
+        self.view.open_chat(chat_id)
+        _pump()
+
+    def _older_buttons(self):
+        return [w for w in _walk(self.view._thread)
+                if isinstance(w, Gtk.Button)
+                and w.get_label() in ("Load older messages", "Loading…")]
+
+    def test_reopening_same_chat_keeps_one_older_button(self):
+        self.client.older["c1"] = ([_msg("m0", "old")], None)
+        self._open()
+        self.assertEqual(len(self._older_buttons()), 1)
+        # Clicking the open chat's row again used to orphan the button
+        # reference, so the next sync stacked a second "Load older" on top.
+        self.view.open_chat("c1")
+        _pump()
+        self.view._sync_older_row()
+        self.assertEqual(len(self._older_buttons()), 1)
+
+    def test_reopening_same_chat_keeps_reply_context(self):
+        self._open()
+        msg = self.view._cached_messages("c1")[0]
+        self.view._set_reply(msg)
+        self.view.open_chat("c1")
+        self.assertIs(self.view._reply_to, msg)
+        self.view.open_chat("c2")  # a real switch still drops it
+        self.assertIsNone(self.view._reply_to)
+
+    def test_switch_resets_inflight_older_load(self):
+        self._open()
+        self.view._msg_loading = True  # a load-older in flight for c1
+        self.view.open_chat("c2")
+        self.assertFalse(self.view._msg_loading)
+
+    def test_files_only_send_gets_its_own_echo(self):
+        self._open()
+        self.view._entry.set_text("first")
+        self.view._on_send()
+        first = self.view._optimistic["widget"]
+        # A files-only send right behind it (before the reconcile) must get a
+        # NEW echo — it used to hijack the first message's bubble.
+        self.view._stage_bytes(b"%PDF-1.4 fake", "application/pdf", "spec.pdf")
+        self.view._on_send()
+        second = self.view._optimistic["widget"]
+        self.assertIsNot(first, second)
+        self.assertIs(second.get_parent(), self.view._thread)
+        names = [w.get_text() for w in _walk(second) if isinstance(w, Gtk.Label)]
+        self.assertIn("spec.pdf", names)
+        _pump(300)
+        self.assertEqual(self.client.uploads, [("c1", "spec.pdf")])
+
+    def test_rich_send_with_image_fails_instead_of_dropping_it(self):
+        self._open()
+        self.client.fail_html = True
+        self.view._entry.set_text("look at this")
+        self.view._stage_bytes(_png(), "image/png", "shot.png")
+        self.view._on_send()
+        _pump(400)
+        # No silent plain-text fallback that loses the picture…
+        self.assertEqual(self.client.sends, [])
+        # …the bubble is flagged un-sent with Retry instead.
+        self.assertEqual([c for c, _w in self.view._failed_bubbles], ["c1"])
+
+    def test_markdown_only_send_still_falls_back_to_plain(self):
+        self._open()
+        self.client.fail_html = True
+        self.view._entry.set_text("**urgent** fix")
+        self.view._on_send()
+        _pump(400)
+        self.assertEqual(self.client.sends, [("c1", "**urgent** fix")])
+        self.assertEqual(self.view._failed_bubbles, [])
+
+    def test_edit_is_in_place_and_keeps_older_history(self):
+        self.client.older["c1"] = ([_msg("m0", "old")], None)
+        self._open()
+        self.view._load_older()
+        _pump()
+        self.assertEqual(self._thread_ids(), ["m0", "m1", "m2"])
+        self.view._start_edit({"id": "m2", "text": "y", "is_mine": True})
+        self.view._entry.set_text("y, corrected")
+        self.view._on_send()
+        # Optimistic: the bubble shows the new text before the round-trip.
+        texts = [w.get_text() for w in _walk(self.view._bubble_widgets["m2"])
+                 if isinstance(w, Gtk.Label)]
+        self.assertIn("y, corrected", texts)
+        _pump(400)
+        self.assertEqual(self.client.edits, [("c1", "m2", "y, corrected")])
+        # Paged-in history survives (the old path invalidated + reloaded).
+        self.assertEqual(self._thread_ids(), ["m0", "m1", "m2"])
+
+    def test_failed_set_reaction_rolls_back_in_place(self):
+        self.client.older["c1"] = ([_msg("m0", "old")], None)
+        self._open()
+        self.view._load_older()
+        _pump()
+        self.client.fail_set = True
+        m1 = next(m for m in self.view._cached_messages("c1") if m["id"] == "m1")
+        self.view._react(m1, "🎉")
+        _pump(400)
+        pills = [w.get_text() for w in _walk(self.view._thread)
+                 if isinstance(w, Gtk.Label)
+                 and "cloudy-reaction" in w.get_css_classes()]
+        self.assertNotIn("🎉", pills)
+        self.assertEqual(self._thread_ids(), ["m0", "m1", "m2"])
+
+    def test_chat_opened_before_list_resolves_header_and_selection(self):
+        # Notification deep link: the chat opens before the list knows it.
+        self.client.pages["c1"] = [_msg("m1", "x")]
+        self.view.open_chat("c1")
+        _pump()
+        self.assertEqual(self.view._header_title.get_title(), "Conversation")
+        self.client.chats_page1 = [_chat("c1", "Ann Peak", unread=True)]
+        self._reload_chats()
+        self.assertEqual(self.view._header_title.get_title(), "Ann Peak")
+        self.assertTrue(self.view._star_btn.get_visible())
+        row = self.view._rows_by_id["c1"]
+        self.assertIs(self.view._list.get_selected_row(), row)
+        self.assertFalse(_labels_with(row, "heading"))  # on screen = read
+
+    def test_echo_dropped_when_server_copy_already_rendered(self):
+        self._open()
+        bubble = self.view._render_pending("c1", "**hi**")
+        self.view._optimistic = {"chat_id": "c1", "widget": bubble,
+                                 "text": "**hi**", "confirmed_id": None}
+        # A poll lands the HTML server copy while the POST is still in flight.
+        server = _msg("m3", "hi", markup="<b>hi</b>", is_mine=True)
+        page = self.client.pages["c1"] + [server]
+        self.view._on_poll("c1", (copy.deepcopy(page), None), None)
+        self.assertIs(bubble.get_parent(), self.view._thread)  # not matched yet
+        self.view._on_message_sent("c1", None, "**hi**", [], [], [], bubble,
+                                   {"id": "m3"})
+        self.assertIsNone(bubble.get_parent())  # duplicate echo removed
+        self.assertIsNone(self.view._optimistic)
+        icon = self.view._bubble_widgets["m3"]._status_icon
+        self.assertTrue(icon.get_visible())
+
+    def test_rich_echo_is_rebuilt_not_adopted(self):
+        self._open()
+        bubble = self.view._render_pending("c1", "**hi**")
+        self.view._optimistic = {"chat_id": "c1", "widget": bubble,
+                                 "text": "**hi**", "confirmed_id": "m3"}
+        server = _msg("m3", "hi", markup="<b>hi</b>", is_mine=True)
+        self.view._on_poll("c1", (self.client.pages["c1"] + [server], None), None)
+        widget = self.view._bubble_widgets["m3"]
+        self.assertIsNot(widget, bubble)  # shows the real formatting
+        self.assertIsNone(bubble.get_parent())
+        self.assertIs(widget.get_parent(), self.view._thread)
+
+    def test_pending_echo_keeps_the_clock_across_a_rerender(self):
+        self._open()
+        bubble = self.view._render_pending("c1", "on its way")
+        self.view._optimistic = {"chat_id": "c1", "widget": bubble,
+                                 "text": "on its way", "confirmed_id": None}
+        page = self.client.pages["c1"] + [
+            _msg("m3", "mine earlier", is_mine=True),
+            _msg("m4", "someone else")]
+        self.view._on_poll("c1", (page, None), None)
+        self.assertIs(bubble.get_parent(), self.view._thread)
+        self.assertTrue(bubble._status_icon.get_visible())
+        self.assertEqual(bubble._status_icon.get_icon_name(),
+                         "content-loading-symbolic")
+        self.assertFalse(
+            self.view._bubble_widgets["m3"]._status_icon.get_visible())
+
+    def test_reaction_keeps_delivery_check_on_latest_message(self):
+        self.client.pages["c1"] = [_msg("m1", "x"), _msg("m2", "mine", is_mine=True)]
+        self._open()
+        icon = self.view._bubble_widgets["m2"]._status_icon
+        self.assertTrue(icon.get_visible())
+        m2 = next(m for m in self.view._cached_messages("c1") if m["id"] == "m2")
+        self.view._react(m2, "👍")
+        self.assertTrue(self.view._bubble_widgets["m2"]._status_icon.get_visible())
+        _pump(300)
+
+    def test_select_mode_ring_cleared_without_cache(self):
+        self._open()
+        m1 = self.view._cached_messages("c1")[0]
+        self.view._enter_select_mode(m1)
+        inner = self.view._bubble_widgets["m1"]._bubble
+        self.assertIn("cloudy-selected", inner.get_css_classes())
+        self.app.cache.invalidate()  # entry evicted meanwhile
+        self.view._exit_select_mode()
+        self.assertNotIn("cloudy-selected", inner.get_css_classes())
+
+    def test_revalidate_error_keeps_cached_thread(self):
+        self._open()
+        self.view._on_messages("c1", None, "Graph 503: busy")
+        self.assertIn("m1", self.view._bubble_widgets)
+        self.assertIs(self.view._bubble_widgets["m1"].get_parent(),
+                      self.view._thread)
+        self.assertTrue(any("Couldn't refresh" in t for t in self.window.toasts))
+
+    def test_attachment_picked_for_other_chat_is_not_staged(self):
+        self._open()
+
+        class _File:
+            def load_contents(self, _c):
+                return True, b"data", None
+
+            def query_info(self, *_a):
+                return None
+
+            def get_basename(self):
+                return "notes.txt"
+
+        class _Files:
+            def get_n_items(self):
+                return 1
+
+            def get_item(self, _i):
+                return _File()
+
+        class _Dialog:
+            def open_multiple_finish(self, _r):
+                return _Files()
+
+        self.view._on_attach_chosen(_Dialog(), None, "c1")
+        self.view.open_chat("c2")  # switched before the read finished
+        _pump(300)
+        self.assertEqual(self.view._pending, [])
+
+    def test_google_hides_teams_only_actions(self):
+        self.account.provider = "google"
+        self._open()
+        self.assertFalse(self.view._attach_btn.get_sensitive())
+        self.assertFalse(self.view._try_paste_image())
+        box = self.view._actions_box(self.view._cached_messages("c1")[0],
+                                     Gtk.Popover())
+        self.assertFalse([w for w in _walk(box) if isinstance(w, Gtk.MenuButton)])
 
 
 @_skip

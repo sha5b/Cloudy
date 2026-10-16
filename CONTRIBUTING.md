@@ -39,7 +39,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). In short:
 - `src/modules/` — one package per service (OneDrive, Graph mail, Gmail).
 - `src/widgets/` — reusable GTK4 widget subclasses.
 - `data/ui/` — Blueprint UI definitions.
-- `nautilus-extension/` — the host-side Nautilus (`nautilus-python`) extension.
 
 ## Adding a module
 

@@ -24,7 +24,7 @@ This file is the single source of truth for automated coding agents working in t
 make build        # meson compile (auto-configures _build/ first)
 make test         # meson test: schema/desktop/metainfo/blueprint validators + unit suite
 make test-unit    # headless logic unit tests only (fast, no schema/build needed)
-make lint         # py_compile over src/ + nautilus-extension/
+make lint         # py_compile over src/
 make run          # build + install into ./_install, then launch
 make clean        # wipe _build/, _build/flatpak/, __pycache__
 
@@ -66,7 +66,6 @@ src/cloudy/
     credentials.py        # Loads CLOUDY_* env from .env / secrets.env
     cache.py              # MemoryCache (SWR, TTL, persisted offline)
     auth/                 # MSAL (msal_graph.py), Google loopback+PKCE (google_oauth.py)
-    dbus_service.py       # D-Bus status service for Nautilus extension
     sync.py               # rclone bisync offline sync
     notifications.py      # New-mail/event polling + banners
     ics.py                # iCal parser + reply builder

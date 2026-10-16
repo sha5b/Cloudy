@@ -23,6 +23,7 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/cloudy"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cloudy"
 MOUNTS_DIR="$DATA_DIR/mounts"
 NAUTILUS_EXT="${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/cloudy_nautilus.py"
+USER_ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 GTK3_BOOKMARKS="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/bookmarks"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 
@@ -39,6 +40,14 @@ if [ -d "$MOUNTS_DIR" ]; then
     fusermount3 -u "$mp" 2>/dev/null || fusermount -u "$mp" 2>/dev/null \
       || umount "$mp" 2>/dev/null || echo "  could not unmount $mp (already gone?)"
   done < <(mount | awk -v d="$MOUNTS_DIR" '$3 ~ d {print $3}')
+fi
+
+# --- 2. Per-user app icon copies (core/theme_icon.py keeps them on the variant
+#        matching the colour scheme); they'd outlive the installed app.
+if [ -f "$USER_ICONS/.$APP_ID.variant" ]; then
+  find "$USER_ICONS" -path "*/apps/$APP_ID.*" -delete
+  rm -f "$USER_ICONS/.$APP_ID.variant"
+  echo "  removed per-user app icons"
 fi
 
 if [ "$PURGE" -eq 1 ]; then
@@ -59,8 +68,8 @@ if [ "$PURGE" -eq 1 ]; then
   if [ -f "$GTK3_BOOKMARKS" ]; then
     sed -i "\#$MOUNTS_DIR#d" "$GTK3_BOOKMARKS" && echo "  cleaned gtk-3.0 bookmarks"
   fi
-  # Host Nautilus extension
-  rm -f "$NAUTILUS_EXT" && echo "  removed Nautilus extension"
+  # Host Nautilus extension (older releases installed one)
+  rm -f "$NAUTILUS_EXT" && echo "  removed legacy Nautilus extension"
   # Autostart desktop entry
   rm -f "$AUTOSTART_DIR/$APP_ID.desktop" && echo "  removed autostart entry"
   # Flatpak per-app data, if any

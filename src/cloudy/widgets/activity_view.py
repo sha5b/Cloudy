@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Shahab Nedaei
 """Activity — a per-account notifier feed (the app's "what happened" surface).
 
-This is the first tab and the one selected on a fresh launch. It aggregates the
+Shown in the account header's **Activity** panel (the bell button — an
+Adw.OverlaySplitView sidebar on the right, full width on a narrow window); it
+used to be a tab of its own. It aggregates the
 streams the account exposes into Dashboard-style grouped sections: events
 happening now, invites awaiting a reply, mentions/reactions, recent mail,
 upcoming events and recent chats. There is no single Graph/Google "activity feed"
@@ -17,9 +19,9 @@ from gettext import gettext as _
 
 from gi.repository import Adw, Gtk, Pango
 
-from .format import esc, relative_time, sender_name
-from .metrics import SPACE_L
-from .source_nav import run_async
+from .format import esc, parse_iso_utc, relative_time, sender_name
+from .metrics import SPACE_L, SPACE_M
+from .source_nav import friendly_error, run_async
 
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 # kind → icon for the row prefix (when the item doesn't warrant an accent dot).
@@ -38,14 +40,46 @@ _CHAT_KINDS = {"chat", "reaction", "mention"}
 class ActivityView(Adw.Bin):
     __gtype_name__ = "CloudyActivityView"
 
-    def __init__(self, window, account):
+    def __init__(self, window, account, *, on_items=None, columns: int = 2):
+        """``on_items(items)`` is called whenever a feed is rendered (the
+        header bell derives its badge from it). ``columns``: at most this
+        many feed columns (the side panel is narrow: 1)."""
         super().__init__()
         self._window = window
         self._account = account
+        self._on_items = on_items
+        self._max_columns = max(1, columns)
+        self._panel = self._max_columns == 1  # the header's side panel
         self._has_data = False  # a feed has been rendered at least once
+        self._items: list[dict] = []
+        self._narrow = False  # one column instead of two
+
+        # Two feed columns need ~720px; below that stack them in one column
+        # (two squeezed 150px columns on a phone-width window were unreadable).
+        self._frame = Adw.BreakpointBin(width_request=300, height_request=200)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
+        narrow.connect("apply", lambda *_a: self._set_narrow(True))
+        narrow.connect("unapply", lambda *_a: self._set_narrow(False))
+        self._frame.add_breakpoint(narrow)
+        super().set_child(self._frame)
 
         self._set_status("content-loading-symbolic", _("Loading activity…"))
         self._load_async()
+
+    # The visible content (feed or status page) lives inside the breakpoint
+    # frame; these keep the Adw.Bin child API pointing at it.
+    def set_child(self, child) -> None:
+        self._frame.set_child(child)
+
+    def get_child(self):
+        return self._frame.get_child()
+
+    def _set_narrow(self, narrow: bool) -> None:
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if self._has_data:
+            self._render(self._items)
 
     def refresh_live(self) -> None:
         """Re-pull the feed in place (no loading flicker). Called by the notifier
@@ -88,9 +122,9 @@ class ActivityView(Adw.Bin):
                 return False
             if error:
                 self._set_status("dialog-error-symbolic",
-                                 _("Couldn't load activity"), str(error))
+                                 _("Couldn't Load Activity"), friendly_error(error))
             else:
-                self._set_status("emblem-ok-symbolic", _("You're all caught up"),
+                self._set_status("object-select-symbolic", _("You're All Caught Up"),
                                  _("New mail, invites and messages will show up here."))
             return False
         self._window.get_application().cache.set(self._cache_key(), items)
@@ -99,12 +133,16 @@ class ActivityView(Adw.Bin):
 
     def _render(self, items) -> None:
         self._has_data = True
+        self._items = items
         self.set_child(self._build_feed(items))
+        if self._on_items is not None:
+            self._on_items(items)
 
     def _set_status(self, icon, title, description="") -> None:
-        # StatusPage parses title/description as Pango markup — escape, or a
-        # raw server error ('&', '<' in JSON/HTML payloads) renders blank.
-        page = Adw.StatusPage(icon_name=icon, title=esc(title))
+        # StatusPage parses the description as Pango markup — escape it, or a
+        # raw server error ('&', '<' in JSON/HTML payloads) renders blank. The
+        # title is plain text (escaping it would show a literal "&amp;").
+        page = Adw.StatusPage(icon_name=icon, title=title)
         if description:
             page.set_description(esc(description))
         page.set_vexpand(True)
@@ -114,10 +152,10 @@ class ActivityView(Adw.Bin):
     def _build_feed(self, items: list[dict]) -> Gtk.Widget:
         live = [it for it in items if it.get("live")]
         sections = [
-            (_("Happening now"), _("Events going on right now."), live),
-            (_("Needs your reply"), _("Invitations waiting for a response."),
+            (_("Happening Now"), _("Events going on right now."), live),
+            (_("Needs Your Reply"), _("Invitations waiting for a response."),
              [it for it in items if it["kind"] == "invite" and not it.get("live")]),
-            (_("Mentions & reactions"), _("Where you were mentioned or reacted to."),
+            (_("Mentions & Reactions"), _("Where you were mentioned or reacted to."),
              [it for it in items if it["kind"] in ("mention", "reaction")]),
             (_("Mail"), _("Recent messages."),
              [it for it in items if it["kind"] == "mail"]),
@@ -132,7 +170,7 @@ class ActivityView(Adw.Bin):
         # previous approach — stretched *every* child to the tallest section's
         # height, leaving a huge empty gap under each short one.)
         filled = [(t, d, rows) for t, d, rows in sections if rows]
-        n_cols = min(2, len(filled)) or 1
+        n_cols = 1 if self._narrow else (min(self._max_columns, len(filled)) or 1)
         columns = [Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=SPACE_L,
                            valign=Gtk.Align.START, hexpand=True)
                    for _ in range(n_cols)]
@@ -140,8 +178,11 @@ class ActivityView(Adw.Bin):
         for title, description, rows in filled:
             # Greedy balance: each section joins the currently shortest column.
             idx = heights.index(min(heights))
-            group = Adw.PreferencesGroup(title=title, description=description,
-                                         hexpand=True, valign=Gtk.Align.START)
+            # The side panel is narrow: no per-section blurb there.
+            group = Adw.PreferencesGroup(title=esc(title), hexpand=True,
+                                         valign=Gtk.Align.START)
+            if not self._panel:
+                group.set_description(esc(description))
             for item in rows[:30]:
                 group.add(self._row(item))
             columns[idx].append(group)
@@ -153,13 +194,13 @@ class ActivityView(Adw.Bin):
         for col in columns:
             grid.append(col)
         for side in ("top", "bottom", "start", "end"):
-            getattr(grid, f"set_margin_{side}")(SPACE_L)
+            getattr(grid, f"set_margin_{side}")(SPACE_M if self._panel else SPACE_L)
         return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                   vexpand=True, child=grid)
 
     def _row(self, item: dict) -> Adw.ActionRow:
         row = Adw.ActionRow(title=esc(item["title"]), subtitle=esc(item["subtitle"]))
-        row.set_title_lines(1)
+        row.set_title_lines(2 if self._panel else 1)
         row.set_subtitle_lines(2)
         # An attention item (unread / needs-action / live) leads with an accent
         # dot; everything else with its kind icon.
@@ -175,7 +216,8 @@ class ActivityView(Adw.Bin):
             lbl = Gtk.Label(label=when, valign=Gtk.Align.CENTER)
             lbl.add_css_class("caption")
             lbl.add_css_class("dim-label")
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            if not self._panel:  # a narrow panel wraps the title instead
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
             row.add_suffix(lbl)
         row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
         row.set_activatable(True)
@@ -193,25 +235,66 @@ class ActivityView(Adw.Bin):
             self._window.open_chat(self._account, id_)
 
 
+def attention_count(items, seen: str = "") -> int:
+    """The bell badge: what needs *you* — invitations awaiting a reply, plus
+    @mentions and reactions newer than ``seen`` (an ISO-8601 UTC stamp: when
+    the Activity panel was last opened; "" = never). Unread mail and chats
+    are left out: the Mail and Chat tabs carry their own badges."""
+    seen_dt = parse_iso_utc(seen) if seen else None
+    n = 0
+    for it in items or ():
+        kind = it.get("kind")
+        if kind == "invite" and it.get("attention"):
+            n += 1
+        elif kind in ("mention", "reaction"):
+            when = parse_iso_utc(it.get("when") or "")
+            if seen_dt is None or (when is not None and when > seen_dt):
+                n += 1
+    return n
+
+
 def _is_live(start: str, end: str, all_day: bool) -> bool:
-    """True when an event spans the current moment (start ≤ now ≤ end)."""
+    """True when an event spans the current moment (start ≤ now ≤ end).
+
+    Event times are naive LOCAL wall-clock (Graph's Prefer: outlook.timezone,
+    Google normalized to match) — ``parse_iso_utc`` reads them as local.
+    Treating them as UTC skewed "Live now" by the local UTC offset."""
     if all_day:
         return False
-    s, e = _parse(start), _parse(end)
+    s, e = parse_iso_utc(start), parse_iso_utc(end)
     return s is not None and e is not None and s <= datetime.now(timezone.utc) <= e
 
 
-def _parse(value: str):
-    if not value or "T" not in value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        try:
-            dt = datetime.fromisoformat(value.split(".", 1)[0])
-        except ValueError:
-            return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+def _order_feed(items: list[dict], cap: int = 60) -> list[dict]:
+    """Recent things (mail/chats/mentions) newest first, capped; calendar items
+    soonest first, already-ended ones dropped. Events lie up to two weeks in
+    the FUTURE, so a single newest-first sort put the furthest event at the
+    top of "Upcoming" and let a busy calendar crowd mail and chats out of the
+    shared cap."""
+    def ts(it):
+        when = it.get("when") or ""
+        dt = parse_iso_utc(when)
+        if dt is None and len(when) >= 10:  # all-day "YYYY-MM-DD": local midnight
+            try:
+                dt = datetime.strptime(when[:10], "%Y-%m-%d").astimezone()
+            except ValueError:
+                dt = None
+        return dt.timestamp() if dt is not None else None
+
+    now = datetime.now(timezone.utc).timestamp()
+    recent, upcoming = [], []
+    for it in items:
+        if it["kind"] in ("event", "invite"):
+            end = parse_iso_utc(it.get("end") or "")
+            if end is not None and end.timestamp() < now:
+                continue  # already over — not "upcoming" / not answerable
+            upcoming.append(it)
+        else:
+            recent.append(it)
+    # Items without a timestamp sink to the bottom.
+    recent.sort(key=lambda it: ts(it) or float("-inf"), reverse=True)
+    upcoming.sort(key=lambda it: ts(it) or float("inf"))
+    return recent[:cap] + upcoming[:cap]
 
 
 def _collect_feed(client) -> list[dict]:
@@ -249,6 +332,7 @@ def _collect_feed(client) -> list[dict]:
                              _("Invitation — needs your reply") if pending
                              else (e.get("location") or _("Event"))),
                 "when": e.get("start", ""),
+                "end": e.get("end", ""),
                 "attention": pending or live,
                 "live": live,
             })
@@ -292,6 +376,4 @@ def _collect_feed(client) -> list[dict]:
     except Exception:  # noqa: BLE001
         pass
 
-    # Newest first; items without a timestamp sink to the bottom.
-    items.sort(key=lambda it: it.get("when") or "", reverse=True)
-    return items[:60]
+    return _order_feed(items)

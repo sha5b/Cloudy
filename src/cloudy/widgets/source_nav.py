@@ -90,12 +90,21 @@ def invalidate_cached(app, account_id: str, kind: str) -> None:
 
 # -- listbox helpers ------------------------------------------------------
 def clear_listbox(listbox: Gtk.ListBox) -> None:
-    """Remove every row from a ``Gtk.ListBox``."""
+    """Remove every row from a ``Gtk.ListBox``.
+
+    Only rows: a list with a header func also parents the header widgets
+    directly in the listbox (they go away with their row, and removing one
+    as if it were a row warns "Tried to remove non-child"). Rows are
+    collected first because removing one can re-run the header func and
+    detach the next header mid-walk."""
+    rows = []
     child = listbox.get_first_child()
     while child is not None:
-        nxt = child.get_next_sibling()
-        listbox.remove(child)
-        child = nxt
+        if isinstance(child, Gtk.ListBoxRow):
+            rows.append(child)
+        child = child.get_next_sibling()
+    for row in rows:
+        listbox.remove(row)
 
 
 def patch_listbox(listbox: Gtk.ListBox, items: list[dict],
@@ -208,10 +217,11 @@ def status_page(icon: str, title: str, description: str | None = None
     hand-rolling icon+title boxes so every "nothing here" / "couldn't load"
     surface looks the same.
 
-    Pass RAW text: Adw.StatusPage parses title/description as Pango markup, so
-    this helper escapes both here — a raw server error ('&', '<' in JSON/HTML
-    payloads) would otherwise render blank."""
-    page = Adw.StatusPage(icon_name=icon, title=esc(title), vexpand=True)
+    Pass RAW text. Adw.StatusPage shows the title as plain text but parses the
+    description as Pango markup, so only the description is escaped here — a
+    raw server error ('&', '<' in JSON/HTML payloads) would otherwise render
+    blank, while an escaped title would show a literal '&amp;'."""
+    page = Adw.StatusPage(icon_name=icon, title=title, vexpand=True)
     if description:
         page.set_description(esc(description))
     return page
@@ -275,8 +285,8 @@ def action_row(text: str, button_label: str, on_click: Callable[[], None]
 # scope was consented (e.g. shared-mailbox access). Both REST clients raise this
 # exact phrase when the token provider returns nothing.
 SCOPE_HINT = _(
-    "Cloudy needs permission for shared mailboxes and team calendars. Re-sign "
-    "in to grant access — everything else keeps working."
+    "Cloudy needs permission for shared mailboxes and team calendars. Sign "
+    "in again to grant access — everything else keeps working."
 )
 
 
@@ -464,16 +474,19 @@ def present_add_shared_dialog(window, account, on_added: Callable[[str], None]) 
     """Ask for a shared-mailbox address, persist it on the account, then call
     ``on_added(address)`` so the caller can reload its source list."""
     dialog = Adw.AlertDialog(
-        heading=_("Add shared mailbox"),
+        heading=_("Add Shared Mailbox"),
         body=_("Enter the email address of a shared mailbox you have access to."),
     )
     entry = Gtk.Entry(input_purpose=Gtk.InputPurpose.EMAIL,
-                      placeholder_text=_("name@company.com"))
+                      placeholder_text=_("name@company.com"),
+                      activates_default=True)
+    entry.update_property([Gtk.AccessibleProperty.LABEL], [_("Mailbox address")])
     dialog.set_extra_child(entry)
     dialog.add_response("cancel", _("Cancel"))
     dialog.add_response("add", _("Add"))
     dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
     dialog.set_default_response("add")
+    dialog.set_close_response("cancel")
 
     def on_response(_d, response):
         if response != "add":
@@ -490,3 +503,38 @@ def present_add_shared_dialog(window, account, on_added: Callable[[str], None]) 
 
     dialog.connect("response", on_response)
     dialog.present(window)
+
+
+# -- narrow-friendly dropdowns ---------------------------------------------
+def ellipsize_dropdown(dropdown: Gtk.DropDown, label: str = "") -> None:
+    """Make a string-list ``Gtk.DropDown`` ellipsize its button label.
+
+    The default factory never ellipsizes, so one long folder / section /
+    mailbox name set the minimum width of the whole pane (and with it the
+    window). The popup list keeps full-length (wrapping) names. ``label``
+    becomes the tooltip and accessible name when there is no visible caption.
+    """
+    def setup(_f, item, ellipsize):
+        lbl = Gtk.Label(xalign=0)
+        if ellipsize:
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_width_chars(4)
+        else:
+            lbl.set_wrap(True)
+            lbl.set_max_width_chars(40)
+        item.set_child(lbl)
+
+    def bind(_f, item):
+        obj = item.get_item()
+        text = obj.get_string() if hasattr(obj, "get_string") else str(obj or "")
+        item.get_child().set_label(text)
+
+    for ellipsize, setter in ((True, dropdown.set_factory),
+                              (False, dropdown.set_list_factory)):
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", setup, ellipsize)
+        factory.connect("bind", bind)
+        setter(factory)
+    if label:
+        dropdown.set_tooltip_text(label)
+        dropdown.update_property([Gtk.AccessibleProperty.LABEL], [label])

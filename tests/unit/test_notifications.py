@@ -142,5 +142,28 @@ class TestDigest(unittest.TestCase):
         self.assertEqual(self.nm._app.sent, [])
 
 
+
+class TestTrimSet(unittest.TestCase):
+    def test_bounded_and_keeps_current_ids(self):
+        s = {f"id{i:04d}" for i in range(50)}
+        # The "current poll" ids sort lowest — the old trim evicted exactly
+        # these, so the next poll re-notified them.
+        keep = {"id0000", "id0001", "id0002"}
+        NotificationManager._trim_set(s, 10, keep=keep)
+        self.assertEqual(len(s), 10)
+        self.assertTrue(keep <= s)
+
+    def test_tolerates_none_ids(self):
+        s = {None, "a", "b", "c"}
+        NotificationManager._trim_set(s, 2, keep={"c"})
+        self.assertEqual(len(s), 2)
+        self.assertIn("c", s)
+
+    def test_under_cap_untouched(self):
+        s = {"a", "b"}
+        NotificationManager._trim_set(s, 5)
+        self.assertEqual(s, {"a", "b"})
+
+
 if __name__ == "__main__":
     unittest.main()

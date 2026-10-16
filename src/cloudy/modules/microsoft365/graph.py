@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from .graph_calendar import GraphCalendarMixin
 from .graph_chat import GraphChatMixin
+from .graph_contacts import GraphContactsMixin
 from .graph_files import GraphFilesMixin
 from .graph_http import (  # noqa: F401 — re-exported for existing importers
     BASE_URL,
@@ -24,12 +25,14 @@ from .graph_http import (  # noqa: F401 — re-exported for existing importers
     _StripAuthOnRedirect,
 )
 from .graph_mail import GraphMailMixin
+from .graph_mail_settings import GraphMailSettingsMixin
 from .graph_teams import GraphTeamsMixin
 
 __all__ = ["BASE_URL", "Drive", "GraphClient", "GraphError"]
 
 
-class GraphClient(GraphFilesMixin, GraphMailMixin, GraphCalendarMixin,
+class GraphClient(GraphFilesMixin, GraphMailMixin, GraphMailSettingsMixin,
+                  GraphContactsMixin, GraphCalendarMixin,
                   GraphChatMixin, GraphTeamsMixin, GraphHttp):
     """The assembled Microsoft Graph client — one instance per account, its
     behavior split across per-domain mixins over the shared HTTP base."""

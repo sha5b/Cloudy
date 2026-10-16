@@ -85,12 +85,19 @@ class GraphFilesMixin:
         return self._get(f"/drives/{drive_id}/root:/{rel}", SCOPES_FILES)
 
     def create_share_link(self, drive_id: str, item_id: str, *, editable: bool = False) -> str:
-        body = {"type": "edit" if editable else "view", "scope": "organization"}
         if drive_id == "me":
             path = f"/me/drive/items/{item_id}/createLink"
         else:
             path = f"/drives/{drive_id}/items/{item_id}/createLink"
-        data = self._post(path, body, SCOPES_FILES)
+        kind = "edit" if editable else "view"
+        try:
+            data = self._post(path, {"type": kind, "scope": "organization"},
+                              SCOPES_FILES)
+        except GraphError:
+            # Consumer OneDrive has no organization and rejects that scope;
+            # an "anyone with the link" link is the only kind it can make.
+            data = self._post(path, {"type": kind, "scope": "anonymous"},
+                              SCOPES_FILES)
         return data.get("link", {}).get("webUrl", "")
 
     @staticmethod

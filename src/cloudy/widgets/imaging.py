@@ -18,7 +18,7 @@ def thumbnail_texture(data: bytes, max_edge: int):
     ``ValueError`` if the bytes can't be decoded.
 
     This helper uses GDK and must run on the GTK main thread."""
-    from gi.repository import Gdk, GdkPixbuf
+    from gi.repository import GdkPixbuf
 
     loader = GdkPixbuf.PixbufLoader()
 
@@ -30,12 +30,30 @@ def thumbnail_texture(data: bytes, max_edge: int):
             ldr.set_size(max(1, int(w * scale)), max(1, int(h * scale)))
 
     loader.connect("size-prepared", _on_size)
-    loader.write(data)
-    loader.close()
+    try:
+        loader.write(data)
+    finally:
+        try:
+            loader.close()  # always close, or GdkPixbuf warns on finalize
+        except Exception:  # noqa: BLE001 - write() already reported the error
+            pass
     pix = loader.get_pixbuf()
     if pix is None:
         raise ValueError("undecodable image")
-    return Gdk.Texture.new_for_pixbuf(pix)
+    return _pixbuf_texture(pix)
+
+
+def _pixbuf_texture(pix):
+    """``Gdk.Texture`` from a pixbuf without the deprecated
+    ``Gdk.Texture.new_for_pixbuf`` (GTK 4.20): wrap its pixels as a
+    ``Gdk.MemoryTexture`` directly — no PNG round-trip."""
+    from gi.repository import Gdk
+
+    fmt = (Gdk.MemoryFormat.R8G8B8A8 if pix.get_has_alpha()
+           else Gdk.MemoryFormat.R8G8B8)
+    return Gdk.MemoryTexture.new(
+        pix.get_width(), pix.get_height(), fmt,
+        pix.read_pixel_bytes(), pix.get_rowstride())
 
 
 def shrink_image_bytes(data: bytes, max_edge: int) -> bytes:

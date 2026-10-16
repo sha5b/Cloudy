@@ -12,4 +12,7 @@ test('Unit tests (logic)', python,
     '-p', 'test_*.py',
   ],
   env: test_env,
+  # The suite drives real widgets headlessly (chat/mail/calendar sweeps):
+  # ~90 s on an idle machine, much more under load. Generous on purpose.
+  timeout: 900,
 )

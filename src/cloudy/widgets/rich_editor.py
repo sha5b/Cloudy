@@ -16,9 +16,12 @@ plain text remains available as the fallback body for non-HTML transports.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import re
 from gettext import gettext as _
+from html.parser import HTMLParser
 
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
@@ -35,7 +38,7 @@ _MARKS = {
 _COLORS = [
     (_("Automatic"), ""),
     (_("Red"), "#e01b24"), (_("Orange"), "#ff7800"), (_("Green"), "#2ec27e"),
-    (_("Blue"), "#3584e4"), (_("Purple"), "#9141ac"), (_("Grey"), "#77767b"),
+    (_("Blue"), "#3584e4"), (_("Purple"), "#9141ac"), (_("Gray"), "#77767b"),
 ]
 
 
@@ -67,6 +70,14 @@ class RichTextEditor(Gtk.Box):
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self._on_key_pressed)
         self._view.add_controller(keys)
+
+        # Drag & drop files onto the body: images land inline at the drop
+        # point (Outlook/Gmail behaviour), anything else is handed to
+        # ``on_files_dropped`` (the composer attaches it).
+        self.on_files_dropped = None
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self._on_drop)
+        self._view.add_controller(drop)
 
         scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True,
                                     hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -129,7 +140,7 @@ class RichTextEditor(Gtk.Box):
 
         # Text colour.
         color_btn = Gtk.MenuButton(icon_name="format-text-rich-symbolic",
-                                   tooltip_text=_("Text colour"))
+                                   tooltip_text=_("Text color"))
         color_btn.set_popover(self._color_popover())
         bar.append(color_btn)
 
@@ -243,6 +254,11 @@ class RichTextEditor(Gtk.Box):
         """Reflect the formatting at the cursor in the toolbar toggle states
         (and adopt it as the pending format for typed text)."""
         insert = self._buffer.get_iter_at_mark(self._buffer.get_insert())
+        # get_tags() reports the character AFTER the caret; the formatting
+        # typing continues with is the one BEFORE it (end of a bold word →
+        # stay bold), except at a line start.
+        if not insert.starts_line():
+            insert.backward_char()
         active = set()
         color = ""
         for tag in insert.get_tags():
@@ -273,7 +289,7 @@ class RichTextEditor(Gtk.Box):
             text.set_sensitive(False)  # wrap the existing selection
         box.append(url)
         box.append(text)
-        add = Gtk.Button(label=_("Insert link"))
+        add = Gtk.Button(label=_("Insert Link"))
         add.add_css_class("suggested-action")
         add.connect("clicked",
                     lambda *_a: (self._insert_link(url.get_text(), text.get_text()),
@@ -324,10 +340,11 @@ class RichTextEditor(Gtk.Box):
             existing = buf.get_text(start, line_end, False)
             stripped = self._strip_list_prefix(existing)
             if stripped != existing:  # already a list line → remove the prefix
-                buf.delete(start, line_end)
-                ins = buf.get_iter_at_line(line)
-                ins = ins[1] if isinstance(ins, tuple) else ins
-                buf.insert(ins, stripped)
+                # Delete ONLY the prefix: re-inserting the line as plain text
+                # dropped its bold/link/colour tags and any inline image.
+                prefix_end = start.copy()
+                prefix_end.forward_chars(len(existing) - len(stripped))
+                buf.delete(start, prefix_end)
             else:
                 prefix = "• " if kind == "bullet" else f"{n}. "
                 buf.insert(start, prefix)
@@ -341,7 +358,7 @@ class RichTextEditor(Gtk.Box):
 
     # -- inline images ----------------------------------------------------
     def _on_insert_image(self, _btn) -> None:
-        dialog = Gtk.FileDialog(title=_("Insert image"))
+        dialog = Gtk.FileDialog(title=_("Insert Image"))
         filt = Gtk.FileFilter()
         filt.set_name(_("Images"))
         filt.add_pixbuf_formats()
@@ -363,17 +380,27 @@ class RichTextEditor(Gtk.Box):
             return
         if gfile is None:
             return
-        try:
+
+        def work():
+            # Off the GTK thread: the picked file can sit on a FUSE mount,
+            # where a synchronous read downloads on the UI loop.
             ok, data, _etag = gfile.load_contents(None)
             if not ok:
-                return
+                return None
             ctype = "image/png"
             info = gfile.query_info("standard::content-type", 0, None)
             if info and info.get_content_type():
                 ctype = info.get_content_type()
-        except GLib.Error:
-            return
-        self.insert_image(bytes(data), ctype)
+            return bytes(data), ctype
+
+        def done(result, error) -> bool:
+            if not error and result:
+                self.insert_image(*result)
+            return False
+
+        from .source_nav import run_async
+
+        run_async(work, done)
 
     def _on_key_pressed(self, _ctrl, keyval, _code, state) -> bool:
         """On Ctrl+V, paste an image from the clipboard if one is present;
@@ -401,6 +428,41 @@ class RichTextEditor(Gtk.Box):
         except Exception:  # noqa: BLE001 - unencodable texture
             return
         self.insert_image(bytes(data.get_data()), "image/png")
+
+    def _on_drop(self, _target, value, x, y) -> bool:
+        files = value.get_files() if value is not None else []
+        if not files:
+            return False
+        # Move the caret to the drop point so inline images land there.
+        bx, by = self._view.window_to_buffer_coords(
+            Gtk.TextWindowType.WIDGET, int(x), int(y))
+        found, it = self._view.get_iter_at_location(bx, by)
+        if found:
+            self._buffer.place_cursor(it)
+        others = []
+        for gfile in files:
+            if _guess_image(gfile.get_basename() or ""):
+                self._load_image_file(gfile)
+            else:
+                others.append(gfile)
+        if others and self.on_files_dropped is not None:
+            self.on_files_dropped(others)
+        return True
+
+    def _load_image_file(self, gfile) -> None:
+        def work():
+            ok, data, _etag = gfile.load_contents(None)
+            return (bytes(data), _guess_image(gfile.get_basename() or "")) \
+                if ok else None
+
+        def done(result, error) -> bool:
+            if not error and result:
+                self.insert_image(*result)
+            return False
+
+        from .source_nav import run_async
+
+        run_async(work, done)
 
     def insert_image(self, data: bytes, content_type: str) -> None:
         """Insert ``data`` as an inline image at the cursor."""
@@ -434,9 +496,52 @@ class RichTextEditor(Gtk.Box):
     def set_plain_text(self, text: str) -> None:
         self._buffer.set_text(text or "")
 
+    def set_html(self, markup: str, inline_images=None) -> None:
+        """Load an HTML body (a resumed draft) into the editor, keeping what
+        the editor can represent — bold/italic/underline/strike, colour,
+        links, lists, line structure and inline (``cid:``/``data:``) images
+        from ``inline_images`` (``[{content_id, content_type,
+        content_bytes(base64)}]``). Anything richer (tables, fonts) degrades
+        to its text, like any rich editor opening foreign HTML."""
+        images: dict = {}
+        for img in inline_images or []:
+            cid = (img.get("content_id") or "").strip().strip("<>")
+            b64 = img.get("content_bytes")
+            if not (cid and b64):
+                continue
+            try:
+                images[cid] = (base64.b64decode(b64),
+                               img.get("content_type") or "image/png")
+            except (ValueError, TypeError):
+                continue
+        self._syncing = True
+        try:
+            self._buffer.set_text("")
+            self._images.clear()
+            importer = _HtmlImporter(self, images)
+            importer.feed(markup or "")
+            importer.close()
+            # Drop the trailing blank lines block closers leave behind.
+            end = self._buffer.get_end_iter()
+            start = end.copy()
+            while start.backward_char() and start.get_char() == "\n":
+                pass
+            if start.get_char() != "\n":
+                start.forward_char()
+            if start.compare(end) < 0:
+                self._buffer.delete(start, end)
+        finally:
+            self._syncing = False
+        self._buffer.place_cursor(self._buffer.get_start_iter())
+
     def get_plain_text(self) -> str:
         return self._buffer.get_text(
             self._buffer.get_start_iter(), self._buffer.get_end_iter(), False)
+
+    def do_grab_focus(self) -> bool:
+        # A Box can't take focus itself (grab_focus() returned False and
+        # focused nothing) — hand it to the text view.
+        return self._view.grab_focus()
 
     def get_html(self):
         """Serialize the buffer to e-mail HTML.
@@ -531,10 +636,18 @@ class RichTextEditor(Gtk.Box):
                 if src is not None:
                     cid = cids.get(anchor)
                     if cid is None:
-                        cid = f"img{len(inline)}@cloudy"
+                        # Content-addressed id (and file name): re-saving a
+                        # draft can then tell an image already on the server
+                        # from a new or replaced one by name alone.
+                        digest = hashlib.sha1(src[0]).hexdigest()[:12]
+                        local = f"img{len(inline)}-{digest}"
+                        cid = f"{local}@cloudy"
                         cids[anchor] = cid
+                        ext = (src[1].split("/", 1)[-1].split(";")[0]
+                               or "png").replace("jpeg", "jpg")
                         inline.append({"content_id": cid, "data": src[0],
-                                       "content_type": src[1]})
+                                       "content_type": src[1],
+                                       "name": f"{local}.{ext}"})
                     out.append(f'<img src="cid:{cid}" style="max-width:600px">')
                 pos.forward_char()
                 cur = None
@@ -560,3 +673,148 @@ class RichTextEditor(Gtk.Box):
             pos = nxt
         flush()
         return "".join(out)
+
+
+_IMAGE_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+              "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}
+
+
+def _guess_image(name: str) -> str:
+    """The image content type for a file name, or "" if it isn't one."""
+    return _IMAGE_EXT.get(name.rsplit(".", 1)[-1].lower(), "") if "." in name else ""
+
+
+class _HtmlImporter(HTMLParser):
+    """Feeds HTML into a :class:`RichTextEditor` buffer (see ``set_html``)."""
+
+    _MARK_TAGS = {"b": "bold", "strong": "bold", "i": "italic", "em": "italic",
+                  "u": "underline", "ins": "underline", "s": "strike",
+                  "strike": "strike", "del": "strike"}
+    _BLOCKS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "table",
+               "blockquote", "pre", "ul", "ol", "li", "hr"}
+    _SKIP = {"style", "script", "head", "title"}
+    _VOID = {"br", "img", "hr", "meta", "link", "input", "col", "area", "base",
+             "wbr", "source"}
+    _COLOR_RE = re.compile(r"(?:^|;)\s*color\s*:\s*(#[0-9a-fA-F]{3,8})")
+
+    def __init__(self, editor: RichTextEditor, images: dict):
+        super().__init__(convert_charrefs=True)
+        self._ed = editor
+        self._buf = editor._buffer
+        self._images = images
+        self._stack: list = []      # [(tag, effects)]
+        self._lists: list = []      # [[kind, counter]]
+        self._skip = 0
+        self._line_start = True
+        self._pre = 0
+
+    # -- buffer helpers --------------------------------------------------
+    def _newline(self) -> None:
+        if not self._line_start and self._buf.get_char_count():
+            self._buf.insert(self._buf.get_end_iter(), "\n")
+            self._line_start = True
+
+    def _tags(self) -> list:
+        table = self._buf.get_tag_table()
+        tags, color, url = [], "", None
+        for _tag, eff in self._stack:
+            for mark in eff.get("marks", ()):
+                tag = table.lookup(mark)
+                if tag is not None and tag not in tags:
+                    tags.append(tag)
+            color = eff.get("color", color)
+            url = eff.get("url", url)
+        if color:
+            tags.append(self._ed._color_tag(color))
+        if url:
+            tags.append(self._ed._link_tag(url))
+        return tags
+
+    def _text(self, text: str) -> None:
+        if not self._pre:
+            text = re.sub(r"\s+", " ", text)
+            if self._line_start:
+                text = text.lstrip()
+        if not text:
+            return
+        self._buf.insert_with_tags(self._buf.get_end_iter(), text, *self._tags())
+        self._line_start = text.endswith("\n")
+
+    # -- parser callbacks ----------------------------------------------------
+    def handle_starttag(self, tag, attrs) -> None:
+        attrs = dict(attrs)
+        if tag in self._SKIP:
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "br":
+            self._buf.insert(self._buf.get_end_iter(), "\n")
+            self._line_start = True
+            return
+        if tag == "img":
+            self._image(attrs.get("src") or "")
+            return
+        if tag in self._BLOCKS:
+            self._newline()
+        if tag in ("ul", "ol"):
+            self._lists.append([tag, 0])
+        elif tag == "li":
+            kind = self._lists[-1] if self._lists else ["ul", 0]
+            kind[1] += 1
+            prefix = "• " if kind[0] == "ul" else f"{kind[1]}. "
+            self._buf.insert(self._buf.get_end_iter(), prefix)
+            self._line_start = False
+        if tag == "pre":
+            self._pre += 1
+        if tag in self._VOID:
+            return
+        eff: dict = {}
+        if tag in self._MARK_TAGS:
+            eff["marks"] = [self._MARK_TAGS[tag]]
+        if tag == "a" and attrs.get("href"):
+            eff["url"] = attrs["href"]
+        color = attrs.get("color") if tag == "font" else None
+        m = self._COLOR_RE.search(attrs.get("style") or "")
+        if m:
+            color = m.group(1)
+        if color and color.startswith("#"):
+            eff["color"] = color
+        self._stack.append((tag, eff))
+
+    def handle_endtag(self, tag) -> None:
+        if tag in self._SKIP:
+            self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
+            return
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                break
+        if tag in ("ul", "ol") and self._lists:
+            self._lists.pop()
+        if tag == "pre":
+            self._pre = max(0, self._pre - 1)
+        if tag in self._BLOCKS:
+            self._newline()
+
+    def handle_data(self, data) -> None:
+        if not self._skip:
+            self._text(data)
+
+    def _image(self, src: str) -> None:
+        payload = None
+        if src.lower().startswith("cid:"):
+            payload = self._images.get(src[4:].strip().strip("<>"))
+        elif src.lower().startswith("data:image/") and ";base64," in src:
+            head, b64 = src[5:].split(";base64,", 1)
+            try:
+                payload = (base64.b64decode(b64), head)
+            except (ValueError, TypeError):
+                payload = None
+        if payload is None:
+            return  # remote images aren't pulled into a draft
+        self._buf.place_cursor(self._buf.get_end_iter())
+        self._ed.insert_image(*payload)
+        self._line_start = False

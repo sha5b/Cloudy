@@ -16,7 +16,7 @@ import re
 from email.utils import getaddresses
 from gettext import gettext as _
 
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk, Pango
 
 from .format import esc, sender_email, sender_name, short_time
 
@@ -48,8 +48,14 @@ def _to_text(body: str) -> str:
 _PAGE_BG = "#ffffff"
 
 
-_CID_IMG_RE = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']cid:[^>]*>", re.IGNORECASE)
-_CID_SRC_RE = re.compile(r"""src\s*=\s*["']cid:([^"']+)["']""", re.IGNORECASE)
+# Attribute text inside a tag: quoted values may contain ``>`` (``alt="a>b"``),
+# so they're consumed whole instead of stopping at the first ``>``.
+_TAG_ATTRS = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""
+# A cid: src in any quoting style: "cid:x", 'cid:x' or bare cid:x.
+_CID_SRC = r"""(?<![\w-])src\s*=\s*(?:"cid:([^"]*)"|'cid:([^']*)'|cid:([^\s>"']+))"""
+_CID_IMG_RE = re.compile(r"<img\b" + _TAG_ATTRS + r"?" + _CID_SRC + _TAG_ATTRS + ">",
+                         re.IGNORECASE)
+_CID_SRC_RE = re.compile(_CID_SRC, re.IGNORECASE)
 
 # Remote image sources are blocked by default to prevent tracking pixels / IP
 # leaks. Only http(s) image URLs are replaced (with a transparent inline
@@ -100,6 +106,21 @@ def _shrink_inline(b64: str, content_type: str):
     return b64, content_type
 
 
+def prepare_message(msg: dict) -> dict:
+    """Downscale a fetched message's over-large inline images IN PLACE.
+
+    Worker-thread safe (Pillow only, no GDK). Call it in the fetch worker:
+    otherwise the decode/resize/encode of every big pasted screenshot ran on
+    the GTK thread at render time — and again on "Load images" and each RSVP
+    re-render. Already-small images pass through (render then re-checks the
+    size cheaply and keeps them)."""
+    for img in (msg or {}).get("inline_images") or []:
+        if img.get("content_bytes"):
+            img["content_bytes"], img["content_type"] = _shrink_inline(
+                img["content_bytes"], img.get("content_type") or "image/png")
+    return msg
+
+
 def _resolve_cids(content: str, inline_images) -> str:
     """Replace ``src="cid:…"`` references with inline ``data:`` URIs built from
     the message's inline attachments (contentId match, ``<>`` tolerated)."""
@@ -112,7 +133,8 @@ def _resolve_cids(content: str, inline_images) -> str:
             uris[cid] = f"data:{ctype};base64,{b64}"
 
     def repl(match):
-        uri = uris.get(match.group(1).strip().strip("<>"))
+        cid = next(g for g in match.groups() if g is not None)
+        uri = uris.get(cid.strip().strip("<>"))
         return f'src="{uri}"' if uri else match.group(0)
 
     return _CID_SRC_RE.sub(repl, content)
@@ -159,8 +181,18 @@ def _wrap_html(content: str, is_html: bool, inline_images=None,
     else:
         body = "<pre>%s</pre>" % html.escape(content)
 
+    # Belt and braces for the regex blocking above: a CSP stops every other
+    # way mail HTML can phone home (unquoted src, srcset, background=,
+    # <link rel=stylesheet>, @import, iframes, video posters…). Remote
+    # images/styles are allowed only once the user opted in.
+    remote = " http: https:" if load_remote else ""
+    csp = ("default-src 'none'; "
+           f"img-src data: cid:{remote}; "
+           f"style-src 'unsafe-inline' data:{remote}; "
+           f"font-src data:{remote}")
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   html, body {{ margin: 0; padding: 18px 20px; background: {bg}; color: {fg};
@@ -198,13 +230,18 @@ def _body_widget(msg: dict, *, load_remote: bool = False) -> Gtk.Widget:
 def _meeting_response_card(msg: dict) -> Gtk.Widget:
     """For an empty-bodied meeting accept/decline notification, show who
     responded and how, instead of a blank page."""
+    # Whole sentences per response, so translators get full grammar.
     meta = {
-        "accepted": ("emblem-ok-symbolic", _("accepted"), "success"),
-        "tentative": ("dialog-question-symbolic", _("tentatively accepted"), "warning"),
-        "declined": ("window-close-symbolic", _("declined"), "error"),
+        "accepted": ("object-select-symbolic",
+                     _("%(who)s accepted the meeting"), "success"),
+        "tentative": ("dialog-question-symbolic",
+                      _("%(who)s tentatively accepted the meeting"), "warning"),
+        "declined": ("window-close-symbolic",
+                     _("%(who)s declined the meeting"), "error"),
     }
-    icon_name, verb, accent = meta.get(
-        msg.get("meeting_response"), ("mail-read-symbolic", _("responded"), "dim-label"))
+    icon_name, sentence, accent = meta.get(
+        msg.get("meeting_response"),
+        ("mail-read-symbolic", _("%(who)s responded to the meeting"), "dim-label"))
     who = sender_name(msg.get("from", "")) or _("Someone")
 
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, vexpand=True,
@@ -214,7 +251,7 @@ def _meeting_response_card(msg: dict) -> Gtk.Widget:
     icon.set_pixel_size(48)
     icon.add_css_class(accent)
     box.append(icon)
-    line = Gtk.Label(label=_("%(who)s %(verb)s the meeting") % {"who": who, "verb": verb},
+    line = Gtk.Label(label=sentence % {"who": who},
                      wrap=True, justify=Gtk.Justification.CENTER)
     line.add_css_class("title-3")
     box.append(line)
@@ -265,6 +302,23 @@ def _open_uri_external(uri: str) -> None:
         pass
 
 
+#: One hidden, never-shown WebView that every reader view is "related" to.
+#: Related views share a single web process, so opening a message no longer
+#: spawns (and tearing the reader down no longer kills) a sandboxed WebKit
+#: process each time — that churn cost ~100 ms per message and logged
+#: "Broken pipe" / "Error releasing name …WebProcess" warnings whenever a
+#: view was dropped while its process was still starting.
+_ANCHOR = None
+
+
+def _anchor_view(WebKit):
+    global _ANCHOR
+    if _ANCHOR is None:
+        _ANCHOR = WebKit.WebView()
+        _ANCHOR.get_settings().set_enable_javascript(False)
+    return _ANCHOR
+
+
 def _build_webview(html_doc: str):
     """Build the shared sandboxed WebView for a complete HTML document, or None
     if WebKitGTK isn't available on this runtime. Links open in the browser."""
@@ -277,7 +331,8 @@ def _build_webview(html_doc: str):
     except ImportError:
         return None
 
-    view = WebKit.WebView(vexpand=True, hexpand=True)
+    view = WebKit.WebView(vexpand=True, hexpand=True,
+                          related_view=_anchor_view(WebKit))
 
     settings = view.get_settings()
     settings.set_enable_javascript(False)
@@ -300,8 +355,15 @@ def _build_webview(html_doc: str):
             clicked = nav.get_navigation_type() == WebKit.NavigationType.LINK_CLICKED
             # A plain click, or a target="_blank" link (which arrives as a
             # new-window request — scripting is off, so nothing else handles it).
+            uri = nav.get_request().get_uri() or ""
             if clicked or new_window:
-                _open_uri_external(nav.get_request().get_uri())
+                _open_uri_external(uri)
+                decision.ignore()
+                return True
+            # Anything else that tries to navigate the reader away from the
+            # loaded document (<meta http-equiv="refresh">, a form submit…)
+            # is dropped: it would fetch a remote page inside the reader.
+            if not uri.startswith("about:"):
                 decision.ignore()
                 return True
         return False
@@ -332,26 +394,58 @@ def _text_fallback(content: str) -> Gtk.Widget:
     return scrolled
 
 
-def _attachments_bar(attachments, on_open) -> Gtk.Widget:
-    """A wrapping row of attachment chips; clicking one calls ``on_open(att)``."""
+def _attachment_icon(att: dict) -> str:
+    ctype = (att.get("content_type") or "").lower()
+    name = (att.get("name") or "").lower()
+    if ctype.startswith("image"):
+        return "image-x-generic-symbolic"
+    if ctype.startswith("message/") or name.endswith(".eml"):
+        return "mail-read-symbolic"
+    if ctype.startswith("text/calendar") or name.endswith(".ics"):
+        return "x-office-calendar-symbolic"
+    return "mail-attachment-symbolic"
+
+
+def _attachments_bar(attachments, on_open, on_save=None,
+                     on_save_all=None) -> Gtk.Widget:
+    """A wrapping row of attachment chips: clicking one calls ``on_open(att)``
+    (view/open it), the chip's save button ``on_save(att)``; with several
+    attachments a "Save all" button calls ``on_save_all(attachments)``."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                  margin_top=8, margin_bottom=8, margin_start=20, margin_end=20)
     flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
-                       max_children_per_line=4, column_spacing=6, row_spacing=6,
-                       margin_top=8, margin_bottom=8, margin_start=20, margin_end=20)
+                       max_children_per_line=4, column_spacing=6, row_spacing=6)
     for att in attachments:
-        chip = Gtk.Button()
-        chip.add_css_class("card")
-        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
-                        margin_top=4, margin_bottom=4, margin_start=8, margin_end=8)
-        icon = ("image-x-generic-symbolic"
-                if (att.get("content_type") or "").lower().startswith("image")
-                else "mail-attachment-symbolic")
-        inner.append(Gtk.Image.new_from_icon_name(icon))
+        chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        chip.add_css_class("linked")
+        chip.add_css_class("cloudy-mail-attachment")
+        open_btn = Gtk.Button(tooltip_text=_("Open"))
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        inner.append(Gtk.Image.new_from_icon_name(_attachment_icon(att)))
         inner.append(Gtk.Label(label=att.get("name") or _("attachment"),
                                ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=24))
-        chip.set_child(inner)
-        chip.connect("clicked", lambda _b, a=att: on_open(a))
+        size = int(att.get("size") or 0)
+        if size:
+            size_lbl = Gtk.Label(label=GLib.format_size(size))
+            size_lbl.add_css_class("dim-label")
+            size_lbl.add_css_class("caption")
+            inner.append(size_lbl)
+        open_btn.set_child(inner)
+        open_btn.connect("clicked", lambda _b, a=att: on_open(a))
+        chip.append(open_btn)
+        if on_save is not None:
+            save_btn = Gtk.Button(icon_name="document-save-symbolic",
+                                  tooltip_text=_("Save…"))
+            save_btn.connect("clicked", lambda _b, a=att: on_save(a))
+            chip.append(save_btn)
         flow.append(chip)
-    return flow
+    box.append(flow)
+    if on_save_all is not None and len(attachments) > 1:
+        all_btn = Gtk.Button(label=_("Save All…"), halign=Gtk.Align.START)
+        all_btn.add_css_class("flat")
+        all_btn.connect("clicked", lambda _b: on_save_all(list(attachments)))
+        box.append(all_btn)
+    return box
 
 
 def _copy_to_clipboard(widget: Gtk.Widget, text: str) -> None:
@@ -364,7 +458,8 @@ def _copy_to_clipboard(widget: Gtk.Widget, text: str) -> None:
     while node is not None and not isinstance(node, Adw.ToastOverlay):
         node = node.get_parent()
     if node is not None:
-        node.add_toast(Adw.Toast(title=_("Copied %s") % text, timeout=2))
+        node.add_toast(Adw.Toast(title=_("Copied %s") % text, timeout=2,
+                                  use_markup=False))
 
 
 def _on_address_link(label: Gtk.Label, uri: str) -> bool:
@@ -396,13 +491,21 @@ def _address_row(prefix: str, value: str) -> Gtk.Widget | None:
 
 
 # -- public builders -----------------------------------------------------
-def build_message_content(msg: dict, on_open_attachment=None, on_rsvp=None) -> Gtk.Widget:
+def build_message_content(msg: dict, on_open_attachment=None, on_rsvp=None,
+                          *, on_save_attachment=None, on_save_all=None,
+                          conversation: Gtk.Widget | None = None,
+                          on_unsubscribe=None) -> Gtk.Widget:
     """Reader content: a fixed header (subject/sender/date) + the body view.
 
     ``on_open_attachment(att)`` (optional) is called when an attachment chip is
-    clicked; without it, chips are hidden. When the message carries a meeting
-    invite (``msg["invite"]``) and ``on_rsvp`` is given, an Accept / Tentative /
-    Decline bar is shown above the body. Suitable for a reading pane or page.
+    clicked; without it, chips are hidden. ``on_save_attachment(att)`` /
+    ``on_save_all(atts)`` add per-chip Save and "Save all". When the message
+    carries a meeting invite (``msg["invite"]``) and ``on_rsvp`` is given, an
+    Accept / Tentative / Decline bar is shown above the body.
+    ``conversation`` (optional) is the thread strip shown above the body.
+    ``on_unsubscribe(info)`` adds an Unsubscribe button when the message
+    carries a usable ``List-Unsubscribe`` (``msg["unsubscribe"]``).
+    Suitable for a reading pane or page.
     """
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 
@@ -440,6 +543,41 @@ def build_message_content(msg: dict, on_open_attachment=None, on_rsvp=None) -> G
         if row is not None:
             header.append(row)
 
+    # Outlook categories / Gmail labels, flag and importance as small pills.
+    pills = []
+    if msg.get("important"):
+        pills.append((_("High importance"), "cloudy-mail-pill-important"))
+    if msg.get("starred"):
+        pills.append((_("Flagged"), "cloudy-mail-pill-flag"))
+    for cat in msg.get("categories") or []:
+        pills.append((cat, "cloudy-mail-category"))
+    if pills:
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                        margin_top=4)
+        for text, css in pills:
+            pill = Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END,
+                             max_width_chars=24)
+            pill.add_css_class("cloudy-mail-pill")
+            pill.add_css_class(css)
+            strip.append(pill)
+        header.append(strip)
+
+    unsub = msg.get("unsubscribe")
+    if unsub and on_unsubscribe is not None:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                      margin_top=4)
+        note = Gtk.Label(label=_("This message is from a mailing list."),
+                         xalign=0, wrap=True, hexpand=True)
+        note.add_css_class("dim-label")
+        note.add_css_class("caption")
+        bar.append(note)
+        btn = Gtk.Button(label=_("Unsubscribe"), valign=Gtk.Align.CENTER)
+        btn.add_css_class("pill")
+        btn.add_css_class("small")
+        btn.connect("clicked", lambda *_a: on_unsubscribe(unsub))
+        bar.append(btn)
+        header.append(bar)
+
     invite = msg.get("invite")
     if invite and on_rsvp is not None:
         from .event_view import build_invite_card
@@ -454,10 +592,78 @@ def build_message_content(msg: dict, on_open_attachment=None, on_rsvp=None) -> G
     attachments = msg.get("attachments") or []
     if attachments and on_open_attachment is not None:
         box.append(Gtk.Separator())
-        box.append(_attachments_bar(attachments, on_open_attachment))
+        box.append(_attachments_bar(attachments, on_open_attachment,
+                                    on_save_attachment, on_save_all))
+    if conversation is not None:
+        box.append(Gtk.Separator())
+        box.append(conversation)
     box.append(Gtk.Separator())
     box.append(_reader_body(msg))
     return box
+
+
+# -- .eml (RFC 822) files ------------------------------------------------
+def parse_eml(raw: bytes) -> dict:
+    """An RFC 822 message (an ``.eml`` attachment / file) as the normalized
+    message dict the reader renders. Attachments carry their bytes inline
+    (``data``) — there's no server to fetch them from — and inline ``cid:``
+    parts become ``inline_images``. Pure stdlib; safe on a worker thread."""
+    import base64
+    from email import policy
+    from email.parser import BytesParser
+    from email.utils import parsedate_to_datetime
+
+    msg = BytesParser(policy=policy.default).parsebytes(raw or b"")
+    received = ""
+    try:
+        when = parsedate_to_datetime(msg.get("date", ""))
+        if when is not None:
+            received = when.isoformat()
+    except (TypeError, ValueError, IndexError):
+        received = ""
+    body_part = msg.get_body(preferencelist=("html", "plain"))
+    body, is_html = "", False
+    if body_part is not None:
+        try:
+            body = body_part.get_content()
+        except (LookupError, KeyError, ValueError):
+            body = (body_part.get_payload(decode=True) or b"").decode(
+                "utf-8", "replace")
+        is_html = body_part.get_content_type() == "text/html"
+    inline, attachments = [], []
+    for i, part in enumerate(msg.walk()):
+        if part.is_multipart() or part is body_part:
+            continue
+        data = part.get_payload(decode=True) or b""
+        cid = (part.get("content-id") or "").strip().strip("<>")
+        filename = part.get_filename()
+        if cid and not filename and part.get_content_maintype() == "image":
+            inline.append({"content_id": cid,
+                           "content_type": part.get_content_type(),
+                           "content_bytes": base64.b64encode(data).decode()})
+            continue
+        if part.get_content_disposition() in ("attachment", "inline") or filename:
+            if cid and is_html and f"cid:{cid}" in body:
+                inline.append({"content_id": cid,
+                               "content_type": part.get_content_type(),
+                               "content_bytes": base64.b64encode(data).decode()})
+                continue
+            attachments.append({"id": f"eml:{i}",
+                                "name": filename or _("attachment"),
+                                "content_type": part.get_content_type(),
+                                "size": len(data), "data": data})
+    return {
+        "id": "",
+        "subject": str(msg.get("subject", "") or "") or _("(no subject)"),
+        "from": str(msg.get("from", "") or ""),
+        "to": str(msg.get("to", "") or ""),
+        "cc": str(msg.get("cc", "") or ""),
+        "received": received,
+        "body": body,
+        "body_html": is_html,
+        "inline_images": inline,
+        "attachments": attachments,
+    }
 
 
 def _reader_body(msg: dict) -> Gtk.Widget:
@@ -471,7 +677,7 @@ def _reader_body(msg: dict) -> Gtk.Widget:
     holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
     banner = Adw.Banner(
         title=_("Some images were blocked to protect your privacy"),
-        button_label=_("Load images"), revealed=True)
+        button_label=_("Load Images"), revealed=True)
     body_view = _body_widget(msg)  # remote content neutralized
     holder.append(banner)
     holder.append(body_view)
@@ -485,3 +691,84 @@ def _reader_body(msg: dict) -> Gtk.Widget:
 
     banner.connect("button-clicked", _load)
     return holder
+
+
+# -- printing ------------------------------------------------------------
+def find_webview(widget):
+    """The WebKit view inside a reader widget tree, or ``None``."""
+    stack = [widget] if widget is not None else []
+    while stack:
+        w = stack.pop()
+        if type(w).__gtype__.name == "WebKitWebView":
+            return w
+        child = w.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    return None
+
+
+def print_text_pages(text: str, lines_per_page: int) -> list[list[str]]:
+    """Split plain text into pages of ``lines_per_page`` lines (the
+    no-WebKit print fallback paginates by line)."""
+    lines = (text or "").splitlines() or [""]
+    per = max(1, int(lines_per_page))
+    return [lines[i:i + per] for i in range(0, len(lines), per)]
+
+
+def message_print_text(msg: dict) -> str:
+    """Header block + plain-text body for the fallback printout."""
+    head = [msg.get("subject") or _("(no subject)")]
+    for label, key in ((_("From:"), "from"), (_("To:"), "to"),
+                       (_("Cc:"), "cc"), (_("Date:"), "received")):
+        if msg.get(key):
+            head.append(f"{label} {msg[key]}")
+    body = msg.get("body", "") or ""
+    text = _to_text(body) if msg.get("body_html") else body
+    return "\n".join(head) + "\n\n" + text
+
+
+def print_message(parent, reader: Gtk.Widget | None, msg: dict) -> None:
+    """Print the open message: WebKit's own print operation when the reader
+    renders HTML (keeps the formatting and images), else a plain-text
+    ``Gtk.PrintOperation`` (no WebKitGTK on this runtime)."""
+    view = find_webview(reader)
+    if view is not None:
+        from gi.repository import WebKit
+
+        op = WebKit.PrintOperation.new(view)
+        op.run_dialog(parent)
+        return
+    text = message_print_text(msg)
+    op = Gtk.PrintOperation()
+    op.set_job_name(msg.get("subject") or "message")
+    state = {}
+
+    def begin(operation, ctx):
+        layout = ctx.create_pango_layout()
+        layout.set_font_description(Pango.FontDescription.from_string("Sans 10"))
+        layout.set_text("X", -1)
+        line_h = max(1, layout.get_pixel_size()[1])
+        per = int(ctx.get_height() // line_h) - 1
+        state["pages"] = print_text_pages(text, per)
+        state["width"] = ctx.get_width()
+        operation.set_n_pages(len(state["pages"]))
+
+    def draw(_operation, ctx, page_nr):
+        cr = ctx.get_cairo_context()
+        layout = ctx.create_pango_layout()
+        layout.set_font_description(Pango.FontDescription.from_string("Sans 10"))
+        layout.set_width(int(state["width"] * Pango.SCALE))
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        layout.set_text("\n".join(state["pages"][page_nr]), -1)
+        from gi.repository import PangoCairo
+
+        cr.move_to(0, 0)
+        PangoCairo.show_layout(cr, layout)
+
+    op.connect("begin-print", begin)
+    op.connect("draw-page", draw)
+    try:
+        op.run(Gtk.PrintOperationAction.PRINT_DIALOG, parent)
+    except GLib.Error:
+        pass

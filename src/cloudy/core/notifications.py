@@ -47,6 +47,13 @@ _DIGEST_SECONDS = 600
 # stays bounded by how many channels the user starred and keeps clear of
 # Graph's aggressive channel-message throttling.
 _CHANNEL_POLL_SECONDS = 240
+# "X reacted 👍 to your message": a modified-since sweep over the most recently
+# active Teams chats (reactions don't move a chat's last-message stamp, so the
+# chat-list poll can't see them). Bounded: at most _REACTION_MAX_CHATS requests
+# per sweep, one sweep per _REACTION_POLL_SECONDS per account.
+_REACTION_POLL_SECONDS = 240
+_REACTION_MAX_CHATS = 10
+_REACTION_BASELINE = timedelta(minutes=5)
 
 
 # One parser/formatter for the whole app: format.parse_iso_utc handles Graph's
@@ -86,6 +93,34 @@ def _newest_post(posts) -> dict | None:
     return tip
 
 
+def new_reactions_on_mine(rows, since: str, seen: set) -> list:
+    """Reactions by other people on MY messages that are new since ``since``.
+
+    ``rows`` are chat-message rows (``chat_messages_modified_since`` shape);
+    each reaction entry carries ``reactors`` ``[{id, name, at}]`` (my own
+    reactions are never listed there). A reaction counts once: its key
+    ``message/emoji/user`` is added to ``seen``. Only reactions *created*
+    after ``since`` qualify — a modified message returns all its reactions,
+    and the old ones must not re-announce when someone adds a new one.
+    Returns ``[(row, emoji, reactor)]``."""
+    out = []
+    for row in rows or ():
+        if not row.get("is_mine") or row.get("deleted") or row.get("system"):
+            continue
+        for r in row.get("reactions") or ():
+            emoji = r.get("emoji", "")
+            for who in r.get("reactors") or ():
+                key = f"{row.get('id')}/{emoji}/{who.get('id') or who.get('name')}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                at = who.get("at", "")
+                if since and at and not _stamp_newer(at, since):
+                    continue  # predates the watermark: old reaction, stay quiet
+                out.append((row, emoji, who))
+    return out
+
+
 class NotificationManager:
     # Bound how many IDs we remember per account to prevent unbounded growth in
     # long-running background sessions.
@@ -112,6 +147,13 @@ class NotificationManager:
         self._digest: dict[str, dict] = {}        # account id -> pending tier-2 summary
         self._busy: set = set()                   # "{kind}:{account id}" polls in flight
         self._open_chat: tuple | None = None      # (account id, chat id) on screen
+        # Reaction sweep: per-account {chat id: modified watermark}, the set of
+        # reaction keys already seen, the last sweep time, and accounts whose
+        # tenant rejected the modified-since filter (sweep disabled).
+        self._reaction_marks: dict[str, dict] = {}
+        self._reaction_seen: dict[str, set] = {}
+        self._reaction_polled: dict[str, float] = {}
+        self._reaction_off: set = set()
         self._timer = None
         self._digest_timer = None
         self._prime_source = None
@@ -491,13 +533,13 @@ class NotificationManager:
         ids = {m.get("id") for m in messages}
         if first_time:  # baseline only: learn current inbox without notifying
             seen.update(ids)
-            self._trim_set(seen, self._MAX_SEEN_MAIL)
+            self._trim_set(seen, self._MAX_SEEN_MAIL, keep=ids)
             self._primed.add(account.id)
             return False
         fresh = [m for m in messages
                  if m.get("id") not in seen and not m.get("is_read", True)]
         seen.update(ids)
-        self._trim_set(seen, self._MAX_SEEN_MAIL)
+        self._trim_set(seen, self._MAX_SEEN_MAIL, keep=ids)
         # Live-update the open mail list and Activity feed (like the badge, this
         # happens even when the banner is suppressed by DND/quiet hours — nothing
         # is interruptive). Also drop the cached lists so a view opened *later*
@@ -564,7 +606,10 @@ class NotificationManager:
                     lambda r, e: self._on_calendar(account, r, e))
 
     def _on_calendar(self, account, events, error) -> bool:
-        if error or not events:
+        # Only an ERROR skips the baseline: an empty next hour is a valid
+        # baseline too (returning early on it left the account unprimed, so
+        # the first event hours later was swallowed as "baseline").
+        if error or events is None:
             return False
         now = datetime.now(timezone.utc)
         # An event newly inside the next-hour window → tell an open calendar /
@@ -575,7 +620,7 @@ class NotificationManager:
         first_time = f"cal:{account.id}" not in self._primed
         new_ids = ids - seen
         seen.update(ids)
-        self._trim_set(seen, self._MAX_SEEN_EVENTS)
+        self._trim_set(seen, self._MAX_SEEN_EVENTS, keep=ids)
         if first_time:
             self._primed.add(f"cal:{account.id}")
         elif new_ids:
@@ -611,7 +656,10 @@ class NotificationManager:
                 if self._allowed(1):
                     self._notify_event(account, ev, start)
                 self._notified_events.add(key)
-                self._trim_set(self._notified_events, self._MAX_NOTIFIED_EVENTS)
+        # Never evict a reminder for an event still in the window, or it fires
+        # again on the next poll.
+        self._trim_set(self._notified_events, self._MAX_NOTIFIED_EVENTS,
+                       keep={f"{account.id}:{ev.get('id')}" for ev in events})
         return False
 
     def _notify_event(self, account, ev, start) -> None:
@@ -682,7 +730,8 @@ class NotificationManager:
             seen.add(eid)
             if not first_time and self._allowed(1):
                 self._notify_invite(account, ev)
-        self._trim_set(seen, self._MAX_SEEN_EVENTS)
+        self._trim_set(seen, self._MAX_SEEN_EVENTS,
+                       keep={ev.get("id") for ev in pending})
         return False
 
     def refresh_invites(self, account_id: str) -> None:
@@ -762,7 +811,9 @@ class NotificationManager:
                 seen[c["id"]] = c.get("last_at", "")
             self._trim_chat_seen(seen, self._MAX_SEEN_CHAT)
             self._primed.add(f"chat:{account.id}")
+            self._poll_reactions(account, chats)
             return False
+        self._poll_reactions(account, chats)
         unread = self._chat_unread.setdefault(account.id, set())
         muted = self._muted_ids(account, "chat")
         badge_changed = False
@@ -820,6 +871,107 @@ class NotificationManager:
         note.set_default_action(
             Gio.Action.print_detailed_name("app.notify-open-chat", payload))
         self._app.send_notification(f"chat-{account.id}-{chat['id']}", note)
+
+    # -- reactions to my chat messages (Teams) ---------------------------
+    def _poll_reactions(self, account, chats) -> None:
+        """Sweep the most recently active chats for messages modified since
+        each chat's watermark and announce new reactions on my messages. The
+        first sweep of a chat is a silent baseline. Teams work/school only."""
+        if (account.provider != "microsoft" or account.is_personal
+                or account.id in self._reaction_off):
+            return
+        now_mono = time.monotonic()
+        if now_mono - self._reaction_polled.get(account.id, -1e9) < _REACTION_POLL_SECONDS:
+            return
+        self._reaction_polled[account.id] = now_mono
+        recent = sorted((c for c in chats if c.get("id")),
+                        key=lambda c: c.get("last_at", "") or "",
+                        reverse=True)[:_REACTION_MAX_CHATS]
+        if not recent:
+            return
+        marks = self._reaction_marks.setdefault(account.id, {})
+        baseline = (datetime.now(timezone.utc) - _REACTION_BASELINE).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z")
+        jobs = [(c, marks.get(c["id"]) or baseline, c["id"] not in marks)
+                for c in recent]
+
+        def work():
+            from ..widgets.clients import build_account_client
+
+            client = build_account_client(self._app, account)
+            fetch = getattr(client, "chat_messages_modified_since", None)
+            if fetch is None:
+                return {"unsupported": True}
+            out = {}
+            for chat, since, _first in jobs:
+                try:
+                    out[chat["id"]] = fetch(chat["id"], since)
+                except Exception as exc:  # noqa: BLE001 - per-chat, keep sweeping
+                    if str(exc).startswith("Graph 400"):
+                        return {"unsupported": True}
+                    out[chat["id"]] = None
+            return out
+
+        self._spawn(f"react:{account.id}", work,
+                    lambda r, e: self._on_reactions(account, jobs, r, e))
+
+    def _on_reactions(self, account, jobs, result, error) -> bool:
+        if error or not result:
+            return False
+        if result.get("unsupported"):
+            self._reaction_off.add(account.id)  # filter rejected: stay quiet
+            return False
+        marks = self._reaction_marks.setdefault(account.id, {})
+        seen = self._reaction_seen.setdefault(account.id, set())
+        muted = self._muted_ids(account, "chat")
+        to_notify = []
+        for chat, since, first in jobs:
+            got = result.get(chat["id"])
+            if got is None:
+                continue  # transient failure: keep the old watermark, retry later
+            rows, newest = got
+            if newest and _stamp_newer(newest, marks.get(chat["id"]) or since):
+                marks[chat["id"]] = newest
+            else:
+                marks.setdefault(chat["id"], since)
+            fresh = new_reactions_on_mine(rows, since, seen)
+            if first or chat["id"] in muted:
+                continue  # baseline / muted: remember, never announce
+            if self._open_chat == (account.id, chat["id"]):
+                win = self._main_window()
+                if win is not None and win.is_active():
+                    continue  # the user is looking at it
+            for row, emoji, who in fresh:
+                to_notify.append((chat, row, emoji, who))
+        if len(seen) > 4000:  # bound a long-running session
+            seen.clear()
+        if not to_notify or not self._allowed(2):
+            return False
+        for chat, row, emoji, who in to_notify[:_MAX_MAIL_PER_TICK]:
+            self._notify_reaction(account, chat, row, emoji, who)
+        return False
+
+    def _notify_reaction(self, account, chat, row, emoji, who) -> None:
+        name = who.get("name") or _("Someone")
+        snippet = " ".join((row.get("text", "") or "").split())
+        if len(snippet) > 80:
+            snippet = snippet[:79] + "…"
+        title = chat.get("name", "") or _("Chat")
+        note = Gio.Notification.new(title)
+        if snippet:
+            body = _("%(name)s reacted %(emoji)s to your message: %(text)s") % {
+                "name": name, "emoji": emoji, "text": snippet}
+        else:
+            body = _("%(name)s reacted %(emoji)s to your message") % {
+                "name": name, "emoji": emoji}
+        note.set_body(body)
+        note.set_icon(self._type_icon("user-available-symbolic"))
+        note.set_priority(Gio.NotificationPriority.NORMAL)
+        payload = GLib.Variant("s", f"{account.id}\x1f{chat['id']}")
+        note.set_default_action(
+            Gio.Action.print_detailed_name("app.notify-open-chat", payload))
+        self._app.send_notification(
+            f"react-{account.id}-{chat['id']}-{row.get('id', '')}", note)
 
     # -- starred channels (Teams) ----------------------------------------
     # Watermarks ("the newest post the user has seen") live in a notifier-side
@@ -950,19 +1102,19 @@ class NotificationManager:
         self._app.send_notification(f"channel-{account.id}-{pin.get('id', '')}", note)
 
     @staticmethod
-    def _trim_set(s: set, max_size: int) -> None:
-        """Drop oldest items from a set to keep it bounded.
+    def _trim_set(s: set, max_size: int, keep=()) -> None:
+        """Bound a dedup set to ``max_size`` items.
 
-        Sets don't remember insertion order, so we fall back to an arbitrary
-        deterministic subset when over capacity. The cap is large enough that
-        in practice we won't drop live items prematurely."""
-        if len(s) <= max_size:
+        Sets don't remember insertion order, so eviction is arbitrary — which
+        is only safe for ids the server no longer returns. ``keep`` (the ids in
+        the poll just processed) is never evicted: dropping one of those would
+        make the very next poll treat it as new and notify it again."""
+        excess = len(s) - max_size
+        if excess <= 0:
             return
-        # Keep the newest max_size items by sorting if possible, otherwise trim.
-        items = sorted(s)
-        excess = len(items) - max_size
-        if excess > 0:
-            s.difference_update(items[:excess])
+        keep = set(keep)
+        evictable = sorted((x for x in s if x not in keep), key=str)
+        s.difference_update(evictable[:excess])
 
     @staticmethod
     def _trim_chat_seen(seen: dict, max_size: int) -> None:

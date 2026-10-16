@@ -41,6 +41,10 @@ class Account:
     # Per-account email signature, appended to new messages, replies and
     # forwards. Plain text (the composer turns it into HTML on send).
     signature: str = ""
+    # The rich (HTML) signature edited in Preferences with the rich editor;
+    # when set it wins over ``signature``, which then holds its plain-text
+    # rendering (kept for older builds and as a fallback).
+    signature_html: str = ""
 
     # Consumer mail domains that have no Teams/SharePoint/Chat/Workspace and no
     # shared-mailbox delegation — the business-only surfaces are hidden for them.
@@ -83,6 +87,7 @@ class Account:
             pinned_sources=list(data.get("pinned_sources", [])),
             muted_sources=list(data.get("muted_sources", [])),
             signature=data.get("signature", ""),
+            signature_html=data.get("signature_html", ""),
         )
 
 
@@ -152,9 +157,19 @@ class AccountRegistry(GObject.Object):
             self.emit("changed")
 
     def new_id(self, provider: str) -> str:
-        """Return a stable-ish unique id for a new account of ``provider``."""
-        n = 1
+        """Return a never-reused id for a new account of ``provider``.
+
+        Ids used to be the lowest free ``<provider>-N``, so removing
+        "microsoft-1" and adding another account handed the newcomer the old
+        id — and with it everything still keyed by that id: the persistent
+        cache (the old mailbox showed up), the notifier's baselines (the new
+        account's first poll was treated as already seen), mount records.
+        A random suffix makes every account's keyspace its own. Existing
+        ``<provider>-N`` ids stay valid."""
+        import uuid
+
         with self._lock:
-            while f"{provider}-{n}" in self._accounts:
-                n += 1
-            return f"{provider}-{n}"
+            while True:
+                candidate = f"{provider}-{uuid.uuid4().hex[:10]}"
+                if candidate not in self._accounts:
+                    return candidate

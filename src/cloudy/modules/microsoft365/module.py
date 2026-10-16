@@ -25,6 +25,7 @@ from gettext import gettext as _
 from ...core.interfaces import (
     CalendarCapability,
     ChatCapability,
+    ContactsCapability,
     FilesCapability,
     MailCapability,
     ModuleContext,
@@ -35,7 +36,7 @@ from ...core.interfaces import (
 )
 class Microsoft365Module(
     ServiceModule, FilesCapability, MailCapability, CalendarCapability,
-    ChatCapability, TeamsCapability,
+    ContactsCapability, ChatCapability, TeamsCapability,
 ):
     id = "microsoft365"
     name = _("Microsoft 365")
@@ -104,6 +105,10 @@ class Microsoft365Module(
     def list_events(self, calendar_id: str, start, end) -> list:
         # calendarView spans the selected calendar; start/end are ISO-8601 UTC.
         return self._graph.list_events(start, end, calendar_id=calendar_id)
+
+    # -- ContactsCapability (Outlook contacts) ----------------------------
+    def list_contacts(self) -> list:
+        return self._graph.list_contacts()
 
     # -- ChatCapability (Teams chats) -------------------------------------
     def list_chats(self) -> list:

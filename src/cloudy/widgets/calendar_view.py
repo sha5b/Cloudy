@@ -1,30 +1,43 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Shahab Nedaei
-"""Calendar surface: a month grid with an agenda list alongside.
+"""Calendar surface: Day / Work week / Week / Month views with an agenda list
+alongside.
 
-Left pane = the source switcher (Microsoft: Me / Teams / Shared) and an agenda
-list of the displayed month's events (past and future). Right pane = a month
-**grid** (``widgets/month_grid.MonthGrid``). Clicking an event — in the agenda
-or a grid chip — opens it in a standalone, non-modal **event window**
-(``widgets/event_window.EventDetailWindow``) rather than an inline pane.
+Left pane = the source switcher (Microsoft: Me / Teams / Shared), a search
+entry (typing filters the month; Enter searches the whole calendar on the
+server) and an agenda list of the focused month's events. Right pane = the
+calendar grid (``widgets/month_grid.MonthGrid`` with its time-grid modes), a
+"Calendars" menu to show/hide and identify (color) each calendar of the Me
+source, and drag-to-reschedule / double-click-or-drag-to-create. Clicking an
+event — in the agenda or the grid — opens it in a standalone, non-modal
+**event window** (``widgets/event_window.EventDetailWindow``).
+
+The chosen view mode and the hidden calendars are remembered per account in
+``$XDG_CONFIG_HOME/cloudy/calendar-view.json`` (a GSettings key would need a
+schema rebuild; this is per-account UI state).
 """
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timedelta, timezone
 from gettext import gettext as _
+from gettext import ngettext
 
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
+from .event_time import local_to_utc_iso
 from .event_window import EventDetailWindow
 from .format import parse_iso_utc
-from .month_grid import MonthGrid, expand_days
+from .month_grid import MonthGrid, color_class, expand_days
 from .source_nav import (
     SCOPE_HINT,
     SourceTabs,
     action_row,
     clear_listbox,
     data_rows,
+    ellipsize_dropdown,
     friendly_error,
     invalidate_cached,
     is_pinned,
@@ -41,7 +54,7 @@ from .source_nav import (
 # (icon, css accent class, tooltip). "notresponded"/"needsaction" stay unmarked
 # here — those rows are instead dimmed wholesale (see _event_row).
 _RESP_ICONS = {
-    "accepted": ("emblem-ok-symbolic", "success", _("Accepted")),
+    "accepted": ("object-select-symbolic", "success", _("Accepted")),
     "tentativelyaccepted": ("dialog-question-symbolic", "warning", _("Tentative")),
     "tentative": ("dialog-question-symbolic", "warning", _("Tentative")),
     "declined": ("window-close-symbolic", "error", _("Declined")),
@@ -73,14 +86,24 @@ class CalendarView(Adw.Bin):
         self._live_ids: set = set()
         self._tick_id = None
         self._tick_count = 0
+        self._calendars: list = []  # the Me source's calendars (lazy)
+        prefs = _load_prefs().get(account.id, {})
+        self._hidden: set = set(prefs.get("hidden") or [])
+        self._search_results = None  # list while showing server search hits
+        self._search_query = ""
 
-        # -- right pane: month grid (built first; the loader feeds it) ----
-        self._grid = MonthGrid(on_event=self._open_event, on_range=self._on_grid_range)
+        # -- right pane: calendar grid (built first; the loader feeds it) ----
+        self._grid = MonthGrid(
+            on_event=self._open_event, on_range=self._on_grid_range,
+            on_create=self._create_at, on_move=self._move_event,
+            on_mode=self._on_mode_changed, modes=True,
+            mode=prefs.get("mode") or "month")
 
         # -- left pane: source switcher + agenda list --------------------
-        self._ctx_dd = Gtk.DropDown(model=Gtk.StringList.new([]), tooltip_text=_("Choose"))
+        self._ctx_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
         self._ctx_dd.add_css_class("flat")
         self._ctx_dd.set_hexpand(True)
+        ellipsize_dropdown(self._ctx_dd, _("Choose a calendar"))
         self._ctx_dd.connect("notify::selected", self._on_ctx_changed)
         self._add_shared_btn = Gtk.Button(
             icon_name="list-add-symbolic", tooltip_text=_("Add a shared mailbox"))
@@ -107,8 +130,11 @@ class CalendarView(Adw.Bin):
                                          vexpand=True)
         list_scroll.set_child(self._list)
 
-        self._search = Gtk.SearchEntry(placeholder_text=_("Search events…"), hexpand=True)
+        self._search = Gtk.SearchEntry(
+            placeholder_text=_("Search events…"), hexpand=True,
+            tooltip_text=_("Type to filter this month · Enter searches all events"))
         self._search.connect("search-changed", self._on_search_changed)
+        self._search.connect("activate", self._on_search_activate)
 
         new_btn = Gtk.Button(
             icon_name="appointment-new-symbolic", tooltip_text=_("New event"))
@@ -118,13 +144,21 @@ class CalendarView(Adw.Bin):
             tooltip_text=_("Meet now — start an instant online meeting"))
         meet_btn.connect("clicked", self._on_meet_now_clicked)
 
+        show_grid_btn = Gtk.Button(
+            icon_name="x-office-calendar-symbolic", tooltip_text=_("Show Calendar"),
+            visible=False)
+        show_grid_btn.update_property([Gtk.AccessibleProperty.LABEL], [_("Show Calendar")])
+        show_grid_btn.connect("clicked", lambda *_a: self._split.set_show_content(True))
+
         sidebar_tb = Adw.ToolbarView()
         if self._is_ms:
             header = Adw.HeaderBar(
                 show_start_title_buttons=False, show_end_title_buttons=False,
+                show_back_button=False,
                 title_widget=SourceTabs(self._on_source_changed))
             header.pack_start(new_btn)
             header.pack_start(meet_btn)
+            header.pack_end(show_grid_btn)
             sidebar_tb.add_top_bar(header)
             bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
                           margin_top=6, margin_bottom=6, margin_start=10, margin_end=10)
@@ -136,23 +170,33 @@ class CalendarView(Adw.Bin):
             bar.append(self._add_shared_btn)
             sidebar_tb.add_top_bar(bar)
         else:
+            # No title widget: the header shows the NavigationPage title
+            # ("Agenda"), styled as a proper (bold) header title.
             header = Adw.HeaderBar(
                 show_start_title_buttons=False, show_end_title_buttons=False,
-                title_widget=Gtk.Label(label=_("Agenda")))
+                show_back_button=False)
             header.pack_start(new_btn)
             header.pack_start(meet_btn)
+            header.pack_end(show_grid_btn)
             sidebar_tb.add_top_bar(header)
         search_bar = Gtk.Box(margin_top=6, margin_bottom=6,
                             margin_start=10, margin_end=10)
         search_bar.append(self._search)
         sidebar_tb.add_top_bar(search_bar)
         sidebar_tb.set_content(list_scroll)
-        sidebar_page = Adw.NavigationPage(title=_("Calendar"), tag="agenda")
+        sidebar_page = Adw.NavigationPage(title=_("Agenda"), tag="agenda")
         sidebar_page.set_child(sidebar_tb)
 
         content_header = Adw.HeaderBar(show_start_title_buttons=False,
-                                       show_end_title_buttons=False,
-                                       title_widget=Gtk.Label(label=_("Calendar")))
+                                       show_end_title_buttons=False)
+        # Show/hide + color legend for the Me source's calendars.
+        self._cal_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                                margin_top=6, margin_bottom=6, margin_start=6,
+                                margin_end=6)
+        self._cal_btn = Gtk.MenuButton(
+            icon_name="x-office-calendar-symbolic", tooltip_text=_("Calendars"),
+            popover=Gtk.Popover(child=self._cal_box), visible=False)
+        content_header.pack_end(self._cal_btn)
         content_tb = Adw.ToolbarView()
         content_tb.add_top_bar(content_header)
         content_tb.set_content(self._grid)
@@ -165,9 +209,14 @@ class CalendarView(Adw.Bin):
         self._split.set_sidebar(sidebar_page)
         self._split.set_content(content_page)
         self.set_child(self._split)
+        # Collapsed (narrow) the split shows only the agenda; this header button
+        # is the way to the month/week grid, and only exists while collapsed.
+        self._split.bind_property("collapsed", show_grid_btn, "visible",
+                                  GObject.BindingFlags.SYNC_CREATE)
 
         self._update_source_ui()
         self._select_context(None)  # load "Me" from cache or the server
+        self._load_calendars()
 
         # Only tick while the calendar is actually shown — no wasted timers (or
         # background refetches) for an account/tab the user isn't looking at.
@@ -241,17 +290,32 @@ class CalendarView(Adw.Bin):
 
     def _set_message(self, text: str) -> None:
         self._clear()
+        self._forget_events()
         self._list.append(message_row(text))
+
+    def _forget_events(self) -> None:
+        """Drop the rendered events along with the agenda: the minute tick
+        re-renders ``self._events`` when the live set changes, which otherwise
+        replaced a loading/error/re-auth message with the PREVIOUS source's
+        events."""
+        self._events = []
+        self._live_ids = set()
 
     def _render(self, events) -> None:
         self._events = events
         self._live_ids = {ev.get("id") for ev in events if _is_live(ev)}
-        self._grid.set_events(events)
+        shown = self._visible(events)
+        self._grid.set_events(shown)
+        if self._search_results is not None:
+            return  # the agenda shows search hits until the search is cleared
         self._clear()
-        if not events:
-            self._set_message(_("No events this month."))
-            self._has_data = False
+        if not shown:
+            self._list.append(message_row(
+                _("No events this month.") if not events
+                else _("All events this month are on hidden calendars.")))
+            self._has_data = bool(events)
             return
+        events = shown
         # Group by day SPAN (not just the start date): an event covering
         # several days appears under each day it covers, matching the grid.
         first, last = self._grid.visible_range()
@@ -266,6 +330,9 @@ class CalendarView(Adw.Bin):
             for ev in evs:
                 self._list.append(self._event_row(ev))
         self._has_data = True
+        # A re-render (refresh / live tick) under an active search must keep
+        # the "No events match" placeholder in step with the new rows.
+        self._sync_no_matches()
 
     def _day_header(self, day: str) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(activatable=False, selectable=False)
@@ -280,11 +347,20 @@ class CalendarView(Adw.Bin):
     def _event_row(self, ev) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(activatable=True)
         row._ev = ev  # type: ignore[attr-defined]
-        row._search = f"{ev.get('subject', '')} {ev.get('location', '')}".lower()
+        row._search = " ".join(
+            [ev.get("subject", "") or "", ev.get("location", "") or "",
+             ev.get("calendar", "") or ""] + list(ev.get("categories") or [])).lower()
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12,
                       margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
         row.set_child(box)
 
+        cls = color_class(ev.get("color", ""))
+        dot = Gtk.Box(width_request=4, valign=Gtk.Align.FILL)
+        dot.add_css_class("cloudy-cal-dot")
+        dot.add_css_class("bar")
+        if cls:
+            dot.add_css_class(cls)
+        box.append(dot)
         time_lbl = Gtk.Label(label=_time_label(ev), xalign=0, width_chars=11)
         time_lbl.add_css_class("caption")
         time_lbl.add_css_class("dim-label")
@@ -314,12 +390,27 @@ class CalendarView(Adw.Bin):
             live = Gtk.Label(label=_("● Live now"), xalign=0)
             live.add_css_class("cloudy-live")
             text.append(live)
-        title = Gtk.Label(label=ev.get("subject") or _("(no title)"), xalign=0,
+        subject = ev.get("subject") or _("(no title)")
+        if ev.get("cancelled"):
+            subject = _("Canceled: %s") % subject
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        title = Gtk.Label(label=subject, xalign=0, hexpand=True,
                           ellipsize=Pango.EllipsizeMode.END)
         title.add_css_class("body")
-        if resp == "declined":
+        if resp == "declined" or ev.get("cancelled"):
             title.add_css_class("cloudy-strikethrough")
-        text.append(title)
+        title_row.append(title)
+        for flag, icon_name, tip in (
+                (ev.get("recurring"), "view-refresh-symbolic", _("Recurring")),
+                (ev.get("private"), "changes-prevent-symbolic", _("Private")),
+                (ev.get("online_url"), "camera-web-symbolic", _("Online meeting"))):
+            if flag:
+                img = Gtk.Image.new_from_icon_name(icon_name)
+                img.set_pixel_size(12)
+                img.add_css_class("dim-label")
+                img.set_tooltip_text(tip)
+                title_row.append(img)
+        text.append(title_row)
         # Location and, when both exist, the owning calendar's name (Google
         # merges several calendars into one agenda — show which one each event
         # came from without losing the room).
@@ -338,10 +429,75 @@ class CalendarView(Adw.Bin):
     # -- search (filter the agenda) --------------------------------------
     def _on_search_changed(self, entry) -> None:
         self._query = entry.get_text().strip().lower()
+        if self._search_results is not None and \
+                entry.get_text().strip() != self._search_query:
+            self._end_search()  # editing the query leaves the server results
         self._list.invalidate_filter()
         self._sync_no_matches()
 
+    def _on_search_activate(self, entry) -> None:
+        """Enter: search every event on the server (not just this month)."""
+        query = entry.get_text().strip()
+        if not query:
+            return
+        if self._is_ms and self._source != "me":
+            self._window.add_toast(_("Search covers your own calendar only."))
+            return
+        self._search_results = []
+        self._search_query = query
+        self._clear()
+        self._list.append(message_row(_("Searching all events…")))
+
+        def work():
+            from .clients import build_account_client
+
+            client = build_account_client(self._window.get_application(), self._account)
+            return client.search_events(query)
+
+        run_async(work, lambda res, err: self._on_search_results(query, res, err))
+
+    def _on_search_results(self, query, results, error) -> bool:
+        if self._search_results is None or self._search_query != query:
+            return False  # the search was cleared/replaced meanwhile
+        self._clear()
+        if error:
+            self._list.append(message_row(
+                _("Couldn't search: %s") % friendly_error(error)))
+            return False
+        results = list(results or [])
+        self._search_results = results
+        header = Gtk.ListBoxRow(activatable=False, selectable=False)
+        lbl = Gtk.Label(label=ngettext(
+            "%(n)d result for “%(q)s” — clear the search to return",
+            "%(n)d results for “%(q)s” — clear the search to return",
+            len(results)) % {"n": len(results), "q": query},
+                        xalign=0, wrap=True, margin_top=10, margin_bottom=4,
+                        margin_start=12, margin_end=12)
+        lbl.add_css_class("dim-label")
+        header.set_child(lbl)
+        header._no_match = True  # type: ignore[attr-defined] - filter keeps it
+        self._list.append(header)
+        results.sort(key=lambda e: e.get("start", ""), reverse=True)
+        for ev in results:
+            row = self._event_row(ev)
+            row._search_hit = True  # type: ignore[attr-defined]
+            date_lbl = Gtk.Label(label=_pretty_day((ev.get("start") or "")[:10]),
+                                 xalign=0)
+            date_lbl.add_css_class("caption")
+            date_lbl.add_css_class("dim-label")
+            self._list.append(row)
+            row.get_child().get_last_child().append(date_lbl)
+        return False
+
+    def _end_search(self) -> None:
+        if self._search_results is None:
+            return
+        self._search_results = None
+        self._render(self._events)
+
     def _filter_row(self, row) -> bool:
+        if getattr(row, "_search_hit", False):
+            return True  # server results aren't re-filtered locally
         if getattr(row, "_no_match", False):
             return True  # the transient placeholder itself stays visible
         if not self._query:
@@ -357,7 +513,7 @@ class CalendarView(Adw.Bin):
         if self._no_matches_row is not None:
             self._list.remove(self._no_matches_row)
             self._no_matches_row = None
-        if not self._query:
+        if not self._query or self._search_results is not None:
             return
         for row in data_rows(self._list, "_ev"):
             if self._query in (getattr(row, "_search", "") or ""):
@@ -376,6 +532,7 @@ class CalendarView(Adw.Bin):
         return list(self._account.shared_mailboxes or [])
 
     def _update_source_ui(self) -> None:
+        self._cal_btn.set_visible(self._source == "me" and len(self._calendars) > 1)
         if not self._is_ms:
             return
         self._ctx_dd.set_visible(self._source in ("teams", "shared"))
@@ -462,10 +619,12 @@ class CalendarView(Adw.Bin):
     def _on_groups_loaded(self, groups, error) -> bool:
         if error is not None:
             self._groups = []
+            if self._source != "teams":
+                return False  # user moved on — don't paint over that source
             if is_scope_error(error) or "Group.Read" in str(error):
                 self._reauth_prompt()
             else:
-                self._set_message(_("Couldn't load teams: %s") % error)
+                self._set_message(_("Couldn't load teams: %s") % friendly_error(error))
             return False
         self._groups = groups
         if self._source == "teams":
@@ -474,8 +633,9 @@ class CalendarView(Adw.Bin):
 
     def _reauth_prompt(self) -> None:
         self._clear()
+        self._forget_events()
         self._list.append(action_row(
-            SCOPE_HINT, _("Re-sign in"),
+            SCOPE_HINT, _("Sign In Again"),
             lambda: self._window.sign_in_account(self._account)))
 
     # -- loading events ---------------------------------------------------
@@ -524,7 +684,7 @@ class CalendarView(Adw.Bin):
                 if is_scope_error(error):
                     self._reauth_prompt()
                 else:
-                    self._set_message(_("Couldn't load calendar: %s") % error)
+                    self._set_message(_("Couldn't load calendar: %s") % friendly_error(error))
             return False
         self._render(events)
         return False
@@ -578,7 +738,8 @@ class CalendarView(Adw.Bin):
             self._list.remove(row)
         self._prune_empty_headers()
         self._window.add_toast(
-            _("Deleted %d events") % len(ids) if len(ids) > 1 else _("Event deleted"))
+            ngettext("Deleted %d event", "Deleted %d events", len(ids)) % len(ids)
+            if len(ids) > 1 else _("Event deleted"))
 
         def work():
             from .clients import build_account_client
@@ -622,7 +783,7 @@ class CalendarView(Adw.Bin):
             return "shared", self._ctx_current["id"]
         return "me", None
 
-    def _on_new_event_clicked(self, _btn) -> None:
+    def _on_new_event_clicked(self, _btn, initial: dict | None = None) -> None:
         if self._is_ms and self._source == "teams":
             self._window.add_toast(
                 _("Team calendars are read-only here. Switch to Me or Shared."))
@@ -641,8 +802,117 @@ class CalendarView(Adw.Bin):
 
         from .event_compose import EventWindow
 
-        EventWindow(self._window, on_calendar=on_calendar,
-                    create_fn=create).present()
+        schedule_fn = None
+        if self._is_ms:
+            def schedule_fn(emails, start, end, interval):
+                from .clients import build_account_client
+
+                return build_account_client(
+                    self._window.get_application(), self._account
+                ).get_schedule(emails, start, end, interval)
+        calendars = self._calendars if source == "me" else None
+        EventWindow(self._window, on_calendar=on_calendar, create_fn=create,
+                    initial=initial, provider=self._account.provider,
+                    calendars=calendars, schedule_fn=schedule_fn,
+                    self_email=self._account.display_name).present()
+
+    def _create_at(self, start, end) -> None:
+        """Grid double-click / drag over empty time → New event prefilled."""
+        self._on_new_event_clicked(None, initial={"start_dt": start, "end_dt": end})
+
+    def _move_event(self, ev, start, end, all_day) -> None:
+        """Drag-to-reschedule from the grid: optimistic move, then PATCH."""
+        if not ev.get("id"):
+            return
+        fmt = "%Y-%m-%d" if (all_day and "T" not in (ev.get("start") or "")) \
+            else "%Y-%m-%dT%H:%M:%S"
+        moved = dict(ev)
+        moved["start"] = start.strftime(fmt)
+        end_shown = end
+        if all_day and "T" not in (ev.get("end") or ""):
+            end_shown = end - timedelta(days=1)  # Google keeps inclusive ends
+        moved["end"] = end_shown.strftime(fmt)
+        self._render([moved if e is ev else e for e in self._events])
+        self._window.add_toast(_("Moving “%s”…") % (ev.get("subject") or _("event")))
+        eid, subject = ev["id"], ev.get("subject") or ""
+        start_iso = local_to_utc_iso(start, all_day=all_day)
+        end_iso = local_to_utc_iso(end, all_day=all_day)
+
+        def work():
+            from .clients import build_account_client
+
+            client = build_account_client(self._window.get_application(), self._account)
+            return client.update_event(eid, subject=subject, start_iso=start_iso,
+                                       end_iso=end_iso, all_day=all_day)
+
+        run_async(work, lambda _r, err: self._on_moved(err))
+
+    def _on_moved(self, error) -> bool:
+        if error:
+            self._window.add_toast(_("Couldn't move event: %s") % friendly_error(error))
+        self._reload_current()  # resync either way (rolls back a failed move)
+        return False
+
+    def _on_mode_changed(self, mode: str) -> None:
+        self._save_prefs(mode=mode)
+
+    # -- calendars (show/hide + colors) ------------------------------------
+    def _load_calendars(self) -> None:
+        def work():
+            from .clients import build_account_client
+
+            client = build_account_client(self._window.get_application(), self._account)
+            return client.list_calendars()
+
+        run_async(work, self._on_calendars)
+
+    def _on_calendars(self, calendars, error) -> bool:
+        if error or not calendars:
+            return False
+        if self._account.provider == "google":
+            # Only Google's "shown" calendars are aggregated (list_events).
+            calendars = [c for c in calendars if c.get("selected") or c.get("primary")]
+        self._calendars = calendars
+        _clear_box(self._cal_box)
+        head = Gtk.Label(label=_("Show calendars"), xalign=0, margin_bottom=4)
+        head.add_css_class("heading")
+        self._cal_box.append(head)
+        for cal in calendars:
+            check = Gtk.CheckButton(active=cal.get("id") not in self._hidden)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            dot = Gtk.Box(width_request=12, height_request=12, valign=Gtk.Align.CENTER)
+            dot.add_css_class("cloudy-cal-dot")
+            cls = color_class(cal.get("color", ""))
+            if cls:
+                dot.add_css_class(cls)
+            row.append(dot)
+            row.append(Gtk.Label(label=cal.get("name") or cal.get("id", ""), xalign=0,
+                                 ellipsize=Pango.EllipsizeMode.END,
+                                 max_width_chars=32))
+            check.set_child(row)
+            check.connect("toggled", self._on_calendar_toggled, cal.get("id", ""))
+            self._cal_box.append(check)
+        self._update_source_ui()
+        return False
+
+    def _on_calendar_toggled(self, check, cal_id: str) -> None:
+        if check.get_active():
+            self._hidden.discard(cal_id)
+        else:
+            self._hidden.add(cal_id)
+        self._save_prefs(hidden=sorted(self._hidden))
+        self._render(self._events)
+
+    def _visible(self, events) -> list:
+        if self._source != "me" or not self._hidden:
+            return list(events)
+        return [e for e in events if e.get("calendar_id", "") not in self._hidden]
+
+    def _save_prefs(self, **changes) -> None:
+        prefs = _load_prefs()
+        entry = prefs.setdefault(self._account.id, {})
+        entry.update(changes)
+        _store_prefs(prefs)
 
     def _on_meet_now_clicked(self, _btn) -> None:
         """Create an instant online meeting (now → +30 min) and open its join
@@ -706,6 +976,39 @@ class CalendarView(Adw.Bin):
         threading.Thread(target=work, daemon=True).start()
 
 
+def _prefs_path() -> str:
+    return os.path.join(GLib.get_user_config_dir(), "cloudy", "calendar-view.json")
+
+
+def _load_prefs() -> dict:
+    try:
+        with open(_prefs_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _store_prefs(prefs: dict) -> None:
+    path = _prefs_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(prefs, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass  # UI state only — never worth an error
+
+
+def _clear_box(box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
 def _join_url(event: dict) -> str:
     """A meeting join link from a raw create_event response — Graph
     (``onlineMeeting.joinUrl``) or Google (``hangoutLink`` / conference video
@@ -730,11 +1033,13 @@ def _is_live(ev) -> bool:
 
 
 def _time_label(ev) -> str:
-    start = ev.get("start", "")
+    start, end = ev.get("start", ""), ev.get("end", "")
     if ev.get("all_day"):
         return _("All day")
     if "T" in start:
-        return start.partition("T")[2][:5]
+        begin = start.partition("T")[2][:5]
+        finish = end.partition("T")[2][:5] if "T" in end else ""
+        return f"{begin}–{finish}" if finish and end[:10] == start[:10] else begin
     return ""
 
 

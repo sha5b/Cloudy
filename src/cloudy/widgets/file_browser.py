@@ -65,9 +65,12 @@ class FileBrowserPane(Adw.Bin):
         ("type", _("Type"), 130), ("mtime", _("Modified"), 160),
     )
 
-    def __init__(self, window):
+    def __init__(self, window, share_link_fn=None):
         super().__init__()
         self._window = window
+        # ``path -> web URL`` (blocking; run off-thread). Only Microsoft
+        # libraries can mint share links, so it is None for other providers.
+        self._share_link_fn = share_link_fn
         self._root: Path | None = None
         self._root_title = ""
         self._history: list[Path] = []
@@ -80,6 +83,7 @@ class FileBrowserPane(Adw.Bin):
         self._child_cache: dict[str, list] = {}
         self._toggle_src = None            # pending single-click expand timer
         self._filter = ""                  # in-folder name filter (current dir only)
+        self._narrow = False               # narrow pane: list shows Name + Size only
 
         # -- header ------------------------------------------------------
         self._back = Gtk.Button(icon_name="go-previous-symbolic",
@@ -94,19 +98,25 @@ class FileBrowserPane(Adw.Bin):
 
         self._crumbs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2,
                                css_classes=["linked"])
+        # The breadcrumb scrolls sideways instead of widening the header (a
+        # deep folder path used to force the whole window wider).
+        self._crumbs_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.EXTERNAL,
+            vscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_width=True, hexpand=True, child=self._crumbs)
         self._header = Adw.HeaderBar(show_start_title_buttons=False,
                                      show_end_title_buttons=False,
-                                     title_widget=self._crumbs)
+                                     title_widget=self._crumbs_scroll)
         self._header.pack_start(nav)
 
         self._new_folder_btn = Gtk.Button(icon_name="folder-new-symbolic",
-                                          tooltip_text=_("New folder"), sensitive=False)
+                                          tooltip_text=_("New Folder…"), sensitive=False)
         self._new_folder_btn.connect("clicked", self._on_new_folder)
         self._upload_btn = Gtk.Button(icon_name="document-send-symbolic",
-                                      tooltip_text=_("Upload files here"), sensitive=False)
+                                      tooltip_text=_("Upload Files…"), sensitive=False)
         self._upload_btn.connect("clicked", self._on_upload)
         self._open_ext_btn = Gtk.Button(icon_name="folder-open-symbolic",
-                                        tooltip_text=_("Open in system Files"),
+                                        tooltip_text=_("Open in Files"),
                                         sensitive=False)
         self._open_ext_btn.connect("clicked", lambda *_a: self._open_uri(self._cur()))
         self._search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic",
@@ -161,7 +171,17 @@ class FileBrowserPane(Adw.Bin):
         toolbar.add_top_bar(self._header)
         toolbar.add_top_bar(self._search_bar)
         toolbar.set_content(self._stack)
-        self.set_child(toolbar)
+        # Narrow pane: drop the Type/Modified list columns (they forced the
+        # pane ~400px wide) and the "Open in Files" button (the right-click
+        # menu still has Open), so the header fits a phone-width window.
+        frame = Adw.BreakpointBin(width_request=300, height_request=200,
+                                  child=toolbar)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 520sp"))
+        narrow.add_setter(self._open_ext_btn, "visible", False)
+        narrow.connect("apply", lambda *_a: self._set_narrow(True))
+        narrow.connect("unapply", lambda *_a: self._set_narrow(False))
+        frame.add_breakpoint(narrow)
+        self.set_child(frame)
 
         # Drop files from other apps (or Nautilus) into the current folder —
         # copying into a mount is how you upload. Accepts a GdkFileList.
@@ -263,6 +283,19 @@ class FileBrowserPane(Adw.Bin):
                 return True
         return False
 
+    def _set_narrow(self, narrow: bool) -> None:
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        if self._view == "list" and self._stack.get_visible_child_name() == "list":
+            self._render_list()
+
+    def _columns(self):
+        """The list columns that fit: Name + Size on a narrow pane."""
+        if self._narrow:
+            return tuple(c for c in self._COLUMNS if c[0] in ("name", "size"))
+        return self._COLUMNS
+
     # -- list header (a non-selectable first row, so columns align) ------
     def _list_header_row(self) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(selectable=False, activatable=False)
@@ -271,7 +304,7 @@ class FileBrowserPane(Adw.Bin):
         spacer = Gtk.Box()
         spacer.set_size_request(50, -1)  # aligns past the chevron + icon columns
         box.append(spacer)
-        for key, label, width in self._COLUMNS:
+        for key, label, width in self._columns():
             if key == self._sort_key:
                 label = label + (" ▾" if self._sort_desc else " ▴")
             btn = Gtk.Button(label=label, has_frame=False)
@@ -375,12 +408,25 @@ class FileBrowserPane(Adw.Bin):
             acc = acc / part
             segments.append((part, acc))
         for i, (label, target) in enumerate(segments):
-            btn = Gtk.Button(label=label)
+            btn = Gtk.Button(label=label, tooltip_text=label)
+            # Long names shrink to ~12 characters at most; the row scrolls
+            # (kept at its end) when even that doesn't fit.
+            lbl = btn.get_child()
+            lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            lbl.set_width_chars(min(len(label), 12))
+            lbl.set_max_width_chars(28)
             btn.add_css_class("flat")
             if i == len(segments) - 1:
                 btn.add_css_class("suggested-action")
             btn.connect("clicked", lambda _b, t=target: self._navigate(t))
             self._crumbs.append(btn)
+        # Keep the current folder (the last crumb) in view.
+        GLib.idle_add(self._scroll_crumbs_to_end)
+
+    def _scroll_crumbs_to_end(self) -> bool:
+        adj = self._crumbs_scroll.get_hadjustment()
+        adj.set_value(adj.get_upper() - adj.get_page_size())
+        return False
 
     # -- rendering --------------------------------------------------------
     def _on_scanned(self, path, entries, error) -> bool:
@@ -388,7 +434,7 @@ class FileBrowserPane(Adw.Bin):
             return False  # stale scan for a folder we've navigated away from
         if error is not None:
             self._show_status("dialog-error-symbolic",
-                              _("Couldn't open this folder"), str(error))
+                              _("Couldn't Open Folder"), str(error))
             return False
         self._entries = entries
         self._render_entries()
@@ -429,11 +475,11 @@ class FileBrowserPane(Adw.Bin):
 
     def _render_entries(self) -> None:
         if not self._entries:
-            self._show_status("folder-symbolic", _("Empty folder"),
+            self._show_status("folder-symbolic", _("Empty Folder"),
                               _("There's nothing here yet."))
             return
         if self._filter and not self._filtered(self._entries):
-            self._show_status("system-search-symbolic", _("No matches"),
+            self._show_status("system-search-symbolic", _("No Results Found"),
                               _("Nothing in this folder matches “%s”.") % self._filter)
             return
         if self._view == "grid":
@@ -539,8 +585,9 @@ class FileBrowserPane(Adw.Bin):
         box.append(name_box)
         box.append(self._cell(human_size(entry["size"]) if not entry["is_dir"] else "",
                               96))
-        box.append(self._cell(type_label(entry), 130))
-        box.append(self._cell(human_time(entry["mtime"]), 160))
+        if not self._narrow:
+            box.append(self._cell(type_label(entry), 130))
+            box.append(self._cell(human_time(entry["mtime"]), 160))
         row.set_child(box)
 
         click = Gtk.GestureClick(button=1)
@@ -668,10 +715,26 @@ class FileBrowserPane(Adw.Bin):
         if not multi:  # single-item-only actions
             add(_("Open"), self._activate, entry)
             add(_("Rename…"), self._rename, entry)
+            if self._share_link_fn is not None:
+                add(_("Copy Share Link"), self._copy_share_link, entry)
         add(_("Copy to…"), self._copy_to, targets)
         add(_("Move to…"), self._move_to, targets)
         add(_("Move to Trash"), self._trash, targets, destructive=True)
         popover.popup()
+
+    def _copy_share_link(self, entry) -> None:
+        self._window.add_toast(_("Creating share link…"))
+        path = entry["path"]
+        run_async(lambda: self._share_link_fn(path), self._on_share_link)
+
+    def _on_share_link(self, url, error) -> bool:
+        if error or not url:
+            self._window.add_toast(_("Couldn't create a share link: %s")
+                                   % (error or _("no link returned")))
+            return False
+        self.get_clipboard().set(url)
+        self._window.add_toast(_("Share link copied."))
+        return False
 
     def _open_uri(self, path) -> None:
         if path is None:
@@ -907,7 +970,7 @@ class FileBrowserPane(Adw.Bin):
         if not entries:
             return
         dialog = Gtk.FileDialog(
-            title=_("Move to folder") if move else _("Copy to folder"))
+            title=_("Move to Folder") if move else _("Copy to Folder"))
 
         def on_pick(fd, result):
             try:
@@ -972,7 +1035,7 @@ class FileBrowserPane(Adw.Bin):
         return False
 
     def _on_new_folder(self, _btn) -> None:
-        dialog = Adw.AlertDialog(heading=_("New folder"),
+        dialog = Adw.AlertDialog(heading=_("New Folder"),
                                  body=_("Name the new folder."))
         row = Adw.EntryRow(title=_("Name"))
         row.set_text(_("New folder"))
@@ -1010,7 +1073,7 @@ class FileBrowserPane(Adw.Bin):
         cur = self._cur()
         if cur is None:
             return
-        dialog = Gtk.FileDialog(title=_("Upload files"))
+        dialog = Gtk.FileDialog(title=_("Upload Files"))
 
         def on_pick(fd, result):
             try:

@@ -26,9 +26,9 @@ from ..modules.microsoft365.mounts import (
 from .event_window import EventDetailWindow
 from .file_browser_utils import recent_changes
 from .format import parse_iso_utc, relative_time
-from .metrics import SPACE_L, SPACE_M
+from .metrics import ICON_MD, SPACE_L, SPACE_M, SPACE_S, SPACE_XS
 from .month_grid import MonthGrid
-from .source_nav import is_pinned, run_async, status_page
+from .source_nav import friendly_error, is_pinned, run_async, status_page
 
 
 class DashboardView(Adw.Bin):
@@ -49,10 +49,17 @@ class DashboardView(Adw.Bin):
         # fires row-selected; the rows aren't activatable so row-activated never
         # fired and the view never switched.
         self._list.connect("row-selected", self._on_section_selected)
+        # Collapsed (narrow) split: picking a section — even the one already
+        # selected — goes to its page.
+        self._list.connect("row-activated",
+                           lambda *_: self._split.set_show_content(True))
         sidebar_tb = Adw.ToolbarView()
+        # No custom title widget: the header then shows the page title in the
+        # standard bold title style (a bare Gtk.Label rendered regular-weight).
+        # No back button either — the window's header already has one.
         sidebar_tb.add_top_bar(Adw.HeaderBar(
             show_start_title_buttons=False, show_end_title_buttons=False,
-            title_widget=Gtk.Label(label=_("Overview"))))
+            show_back_button=False))
         sidebar_tb.set_content(Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, child=self._list))
         sidebar_page = Adw.NavigationPage(title=_("Overview"), tag="sections")
@@ -74,6 +81,8 @@ class DashboardView(Adw.Bin):
             min_sidebar_width=240, max_sidebar_width=320, sidebar_width_fraction=0.28)
         self._split.set_sidebar(sidebar_page)
         self._split.set_content(content_page)
+        # When collapsed, open on Today (the sections list is one Back away).
+        self._split.set_show_content(True)
         self.set_child(self._split)
 
         engine = window.get_application().engine
@@ -92,7 +101,7 @@ class DashboardView(Adw.Bin):
         if not self._accounts:
             self._content.set_child(Adw.StatusPage(
                 icon_name="dialog-information-symbolic",
-                title=_("Nothing to show yet"),
+                title=_("Nothing to Show Yet"),
                 description=_("Sign in to an account to see your day here.")))
             return
         self._content.set_child(self._spinner(_("Loading your day…")))
@@ -127,7 +136,7 @@ class DashboardView(Adw.Bin):
             child = nxt
         self._section_rows = {}
         for key, title, icon in self._sections():
-            row = Adw.ActionRow(title=title)
+            row = Adw.ActionRow(title=title, activatable=True)
             row.add_prefix(Gtk.Image.new_from_icon_name(icon))
             badge = Gtk.Label()
             badge.add_css_class("dim-label")
@@ -267,8 +276,8 @@ class DashboardView(Adw.Bin):
                 # "Loading your day…" spinner forever when the fetch raises.
                 if not self._data:
                     self._content.set_child(status_page(
-                        "dialog-warning-symbolic", _("Couldn't load your day"),
-                        str(error) if error else _("No data returned.")))
+                        "dialog-warning-symbolic", _("Couldn't Load Your Day"),
+                        friendly_error(error) if error else _("No data returned.")))
                 return
             app.cache.set(self._CACHE_KEY, res)
             self._on_loaded(res)
@@ -389,7 +398,7 @@ class DashboardView(Adw.Bin):
     # -- section rendering ------------------------------------------------
     def _render_section(self) -> None:
         titles = {"today": _("Today"), "calendar": _("Upcoming"),
-                  "mail": _("Recent mail"), "files": _("File changes"),
+                  "mail": _("Recent Mail"), "files": _("File Changes"),
                   "activity": _("Activity"), "pinned": _("Pinned")}
         self._content_title.set_title(titles.get(self._section, _("Overview")))
         self._content_title.set_subtitle(datetime.now().strftime("%A, %d %B"))
@@ -442,9 +451,11 @@ class DashboardView(Adw.Bin):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=SPACE_L)
         box.add_css_class("cloudy-section")
 
-        # Stat cards (clickable → jump to the matching section).
-        stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=SPACE_M,
-                        homogeneous=True)
+        # Stat cards (clickable → jump to the matching section). A FlowBox, not
+        # a homogeneous HBox: five cards in one row forced the window ~600px
+        # wide; now they wrap onto more lines on a narrow window.
+        stat_cards = []
+        stats = _Flow(stat_cards)
         stats.append(self._stat(unread, _("Unread"), "mail-unread-symbolic", "mail"))
         stats.append(self._stat(events_today, _("Events today"),
                                 "x-office-calendar-symbolic", "calendar"))
@@ -456,17 +467,18 @@ class DashboardView(Adw.Bin):
                                 "document-open-recent-symbolic", "files"))
         stats.append(self._stat(mounted, _("Mounted"), "folder-remote-symbolic",
                                 "files"))
-        box.append(stats)
+        box.append(_flow_box(stat_cards, min_child_width=110, max_per_line=5))
 
         # Next event highlight.
         nxt = self._next_event(events)
         box.append(self._next_event_card(nxt))
 
-        # Short previews: next few events + unread mail.
-        previews = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12,
-                           homogeneous=True, vexpand=True)
+        # Short previews: next few events + unread mail. Side by side when
+        # there is room (≥ 280px each), stacked on a narrow window.
+        preview_groups = []
+        previews = _Flow(preview_groups)
         previews.append(self._preview_group(
-            _("Up next"), [self._event_row(a, e) for a, e in events[:5]],
+            _("Up Next"), [self._event_row(a, e) for a, e in events[:5]],
             _("No upcoming events.")))
         unread_msgs = [(a, m) for a, m in messages if not m.get("is_read", True)][:5]
         previews.append(self._preview_group(
@@ -476,7 +488,7 @@ class DashboardView(Adw.Bin):
             previews.append(self._preview_group(
                 _("Activity"), self._recent_activity_rows(5),
                 _("No recent chats or channel posts.")))
-        box.append(previews)
+        box.append(_flow_box(preview_groups, min_child_width=280, max_per_line=3))
         return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                   vexpand=True, child=box)
 
@@ -515,7 +527,11 @@ class DashboardView(Adw.Bin):
             tagged["_account_id"] = account.id
             evs.append(tagged)
         grid.set_events(evs)
-        return grid
+        # The grid's header row is ~700px wide; on a narrow pane scroll it
+        # sideways instead of letting the BreakpointBin clip it.
+        return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                  vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                  vexpand=True, child=grid)
 
     def _open_event(self, ev) -> None:
         account = self._registry.get(ev.get("_account_id", ""))
@@ -548,7 +564,7 @@ class DashboardView(Adw.Bin):
         files = self._data.get("files", [])
         if not files:
             empty = Adw.PreferencesGroup(
-                title=_("Recent changes"),
+                title=_("Recent Changes"),
                 description=_("Newest edits in mounted or synced libraries."))
             empty.add(Adw.ActionRow(
                 title=_("No recent changes"),
@@ -614,12 +630,12 @@ class DashboardView(Adw.Bin):
                 description=_("Recent posts in starred channels and your chats."))
             empty.add(Adw.ActionRow(
                 title=_("Nothing recent"),
-                subtitle=_("Star a channel (★ in Teams) to track its posts here.")))
+                subtitle=_("Star a channel (★ in Board) to track its posts here.")))
             add(empty)
             return scroller
         if activity:
             group = Adw.PreferencesGroup(
-                title=_("Team channels"),
+                title=_("Team Channels"),
                 description=_("Latest posts in channels you starred."))
             for account, item in activity:
                 group.add(self._channel_row(account, item))
@@ -683,17 +699,17 @@ class DashboardView(Adw.Bin):
 
     # -- widgets ----------------------------------------------------------
     def _stat(self, number, caption, icon, section: str | None = None) -> Gtk.Widget:
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
-                        margin_top=18, margin_bottom=18, margin_start=12,
-                        margin_end=12, halign=Gtk.Align.CENTER)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=SPACE_S,
+                        margin_top=SPACE_L, margin_bottom=SPACE_L, margin_start=SPACE_S,
+                        margin_end=SPACE_S, halign=Gtk.Align.CENTER)
         img = Gtk.Image.new_from_icon_name(icon)
-        img.set_pixel_size(24)
+        img.set_pixel_size(ICON_MD)
         img.add_css_class("dim-label")
         inner.append(img)
         num = Gtk.Label(label=str(number))
         num.add_css_class("title-1")
         inner.append(num)
-        cap = Gtk.Label(label=caption)
+        cap = Gtk.Label(label=caption, ellipsize=Pango.EllipsizeMode.END)
         cap.add_css_class("caption")
         cap.add_css_class("dim-label")
         inner.append(cap)
@@ -709,20 +725,21 @@ class DashboardView(Adw.Bin):
         return btn
 
     def _next_event_card(self, pair) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14,
-                      margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=SPACE_M,
+                      margin_top=SPACE_L, margin_bottom=SPACE_L, margin_start=SPACE_L,
+                      margin_end=SPACE_L)
         icon = Gtk.Image.new_from_icon_name("alarm-symbolic")
-        icon.set_pixel_size(28)
+        icon.set_pixel_size(ICON_MD)
         icon.set_valign(Gtk.Align.CENTER)
         box.append(icon)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True,
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=SPACE_XS, hexpand=True,
                        valign=Gtk.Align.CENTER)
         box.append(text)
         if pair is None:
-            head = Gtk.Label(label=_("Nothing left today"), xalign=0)
+            head = Gtk.Label(label=_("Nothing left today"), xalign=0, wrap=True)
             head.add_css_class("heading")
             text.append(head)
-            sub = Gtk.Label(label=_("Enjoy the quiet."), xalign=0)
+            sub = Gtk.Label(label=_("Enjoy the quiet."), xalign=0, wrap=True)
             sub.add_css_class("dim-label")
             text.append(sub)
             box.add_css_class("card")
@@ -751,7 +768,8 @@ class DashboardView(Adw.Bin):
         return btn
 
     def _preview_group(self, title, rows, empty) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=SPACE_S,
+                      valign=Gtk.Align.START)
         head = Gtk.Label(label=title, xalign=0)
         head.add_css_class("heading")
         box.append(head)
@@ -834,15 +852,16 @@ class DashboardView(Adw.Bin):
         from .format import esc
 
         when = _fmt(ev.get("start", ""), ev.get("all_day"))
-        subtitle = f"{when} · {account.display_name}" if when else account.display_name
+        # Location goes in the subtitle, not a suffix label: on a narrow pane
+        # the suffix was squeezed to a useless "R…".
+        subtitle = " · ".join(x for x in (when, ev.get("location"),
+                                          account.display_name) if x)
         row = Adw.ActionRow(title=esc(ev.get("subject") or _("(no title)")),
                             subtitle=esc(subtitle))
         row.set_title_lines(1)
+        row.set_subtitle_lines(2)
         row.add_prefix(Gtk.Image.new_from_icon_name("x-office-calendar-symbolic"))
-        if ev.get("location"):
-            lbl = Gtk.Label(label=ev["location"], css_classes=["dim-label"])
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            row.add_suffix(lbl)
+        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
         row.set_activatable(True)
         row.connect("activated",
                     lambda _r, a=account: self._window.open_account_tab(a, "calendar"))
@@ -873,8 +892,13 @@ class DashboardView(Adw.Bin):
 def _unread_chats(chats) -> int:
     """Chats carrying an unread marker — the Activity badge / "New chats" stat.
     Starred channels don't count here: their unread signal is the Teams tab
-    badge (notifier.channel_unread_count), not the chat list."""
-    return sum(1 for c in chats if c.get("unread"))
+    badge (notifier.channel_unread_count), not the chat list.
+
+    The dashboard aggregate stores ``(account, chat)`` pairs; bare chat dicts
+    are accepted too. (Calling ``.get`` on the pairs raised AttributeError and
+    blanked the whole Overview for any work account with chats.)"""
+    return sum(1 for c in chats
+               if (c[1] if isinstance(c, tuple) else c).get("unread"))
 
 
 def _stamp_after(when: str, mark: str) -> bool:
@@ -894,8 +918,19 @@ def _iso_sort_key(start: str):
     string sort interleaves them in the wrong order. Parsed stamps compare as
     UTC datetimes; unparseable values sink to the end, keeping raw-string order
     among themselves."""
-    dt = parse_iso_utc(start)
+    dt = parse_iso_utc(start) or _date_only_utc(start)
     return (0, dt) if dt is not None else (1, start)
+
+
+def _date_only_utc(start: str):
+    """A bare ``YYYY-MM-DD`` (Google all-day) as local midnight in UTC, so it
+    sorts at the start of its day instead of after every timed event."""
+    if not start or "T" in start or len(start) < 10:
+        return None
+    try:
+        return datetime.strptime(start[:10], "%Y-%m-%d").astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _local_date(start: str):
@@ -903,6 +938,10 @@ def _local_date(start: str):
     for "today" checks that must not compare a UTC date against a local one
     (``"…T23:30:00Z"``.startswith(local today) misses late-evening events)."""
     dt = parse_iso_utc(start)
+    if dt is not None:
+        return dt.astimezone().date()
+    # Google all-day starts are bare dates — already a local calendar day.
+    dt = _date_only_utc(start)
     return dt.astimezone().date() if dt is not None else None
 
 
@@ -940,3 +979,30 @@ def _ago(mtime: float) -> str:
     if delta < 86400:
         return _("%d h ago") % (delta // 3600)
     return _("%d d ago") % (delta // 86400)
+
+
+class _Flow:
+    """Collects children for :func:`_flow_box` with the Gtk.Box ``append``
+    spelling the builders already use."""
+
+    def __init__(self, items: list):
+        self._items = items
+
+    def append(self, widget) -> None:
+        self._items.append(widget)
+
+
+def _flow_box(children, *, min_child_width: int, max_per_line: int) -> Gtk.FlowBox:
+    """A responsive row of equal-width cards that wraps onto further lines
+    when the pane is narrower than ``min_child_width`` per card."""
+    flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                       min_children_per_line=1, max_children_per_line=max_per_line,
+                       column_spacing=SPACE_M, row_spacing=SPACE_M,
+                       valign=Gtk.Align.START)
+    for child in children:
+        child.set_size_request(min_child_width, -1)
+        flow.append(child)
+        # The card (a button / its rows) takes focus itself; the FlowBoxChild
+        # wrapper would only add an extra, invisible Tab stop.
+        child.get_parent().set_focusable(False)
+    return flow

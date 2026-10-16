@@ -13,7 +13,7 @@ menu primary_menu {
 
     item {
       label: _("_Keyboard Shortcuts");
-      action: "win.show-help-overlay";
+      action: "win.shortcuts";
     }
 
     item {
@@ -27,6 +27,16 @@ template $CloudyWindow: Adw.ApplicationWindow {
   title: _("Cloudy");
   width-request: 360;
   height-request: 294;
+
+  // Below this width the sidebar and the content can't both fit (sidebar
+  // >= 240 + content >= 360): collapse to one pane with a back button.
+  Adw.Breakpoint {
+    condition ("max-width: 600sp")
+
+    setters {
+      split_view.collapsed: true;
+    }
+  }
 
   content: Adw.ToastOverlay toast_overlay {
     child: Adw.NavigationSplitView split_view {
@@ -42,7 +52,7 @@ template $CloudyWindow: Adw.ApplicationWindow {
             [start]
             Button {
               icon-name: "list-add-symbolic";
-              tooltip-text: _("Add Account");
+              tooltip-text: _("Add Account…");
               action-name: "app.add-account";
             }
 
@@ -84,7 +94,7 @@ template $CloudyWindow: Adw.ApplicationWindow {
               content: Adw.StatusPage {
                 icon-name: "weather-overcast-symbolic";
                 title: _("Welcome to Cloudy");
-                description: _("Add an account to start using OneDrive, SharePoint and unified mail.");
+                description: _("Add a Microsoft 365 or Google account to bring your files, mail, calendar and chats together.");
 
                 child: Button {
                   halign: center;

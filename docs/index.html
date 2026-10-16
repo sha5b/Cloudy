@@ -7,10 +7,11 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cloudy — OneDrive, SharePoint & unified mail on Linux</title>
-  <meta name="description" content="A native GTK4/Libadwaita app bringing Microsoft 365 (OneDrive, SharePoint, Teams, Mail, Calendar, Chat) and Google (Gmail, Calendar, Drive, Chat) into one GNOME-native window on Fedora." />
+  <meta name="color-scheme" content="light dark" />
+  <title>Cloudy — Microsoft 365 and Google on the GNOME desktop</title>
+  <meta name="description" content="A native GTK4/Libadwaita app for Fedora that brings Microsoft 365 (OneDrive, SharePoint, Teams chat and channels, Outlook mail and calendar) and Google (Gmail, Calendar, Drive, Chat) into one GNOME window." />
   <meta property="og:title" content="Cloudy" />
-  <meta property="og:description" content="Microsoft 365 and Google — OneDrive, SharePoint, mail and calendar — in one GNOME-native app." />
+  <meta property="og:description" content="Files, mail, calendar and chat from Microsoft 365 and Google — in one GNOME-native app." />
   <meta property="og:image" content="https://raw.githubusercontent.com/sha5b/Cloudy/main/docs/assets/og-image.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -18,131 +19,199 @@ SPDX-FileCopyrightText: 2026 Shahab Nedaei
   <meta property="og:url" content="https://sha5b.github.io/Cloudy/" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Cloudy" />
-  <meta name="twitter:description" content="Microsoft 365 and Google — OneDrive, SharePoint, mail and calendar — in one GNOME-native app." />
+  <meta name="twitter:description" content="Files, mail, calendar and chat from Microsoft 365 and Google — in one GNOME-native app." />
   <meta name="twitter:image" content="https://raw.githubusercontent.com/sha5b/Cloudy/main/docs/assets/og-image.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="icon" href="assets/favicon.ico" sizes="any" />
   <link rel="icon" type="image/png" href="assets/favicon-32.png" />
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
   <link rel="stylesheet" href="assets/site.css" />
 </head>
 <body>
 
-  <header class="hero">
-    <img class="logo" src="assets/logo.svg" alt="Cloudy logo" />
-    <h1>Cloudy</h1>
-    <p class="tagline">Microsoft&nbsp;365 and Google in one GNOME-native window.</p>
-    <p class="subtagline">OneDrive · SharePoint · Teams · Mail · Calendar · Chat · OneNote</p>
-    <div class="badges">
-      <span class="badge">GTK4 · Libadwaita</span>
-      <span class="badge">Fedora 44 · GNOME 50</span>
-      <span class="badge">Flatpak &amp; RPM</span>
-      <span class="badge">GPL-3.0-or-later</span>
+  <nav class="topnav">
+    <div class="wrap topnav-inner">
+      <a class="brand" href="#top"><img src="assets/logo.svg" alt="" width="28" height="28" /> Cloudy</a>
+      <div class="navlinks">
+        <a href="#features">Features</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/sha5b/Cloudy">GitHub</a>
+      </div>
     </div>
-    <div class="cta">
-      <a class="btn primary" href="https://github.com/sha5b/Cloudy/releases">Download</a>
-      <a class="btn ghost" href="https://github.com/sha5b/Cloudy">View on GitHub</a>
+  </nav>
+
+  <header class="hero" id="top">
+    <div class="wrap">
+      <img class="logo" src="assets/logo.svg" alt="Cloudy logo: a sheep whose wool is a cloud" width="168" height="168" />
+      <h1>Cloudy</h1>
+      <p class="tagline">Microsoft&nbsp;365 and Google, at home on GNOME.</p>
+      <p class="sub">Files, mail, calendar, contacts and chat from every account — in one native window. No Teams app, no browser tabs.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/sha5b/Cloudy/releases">Download</a>
+        <a class="btn ghost" href="#install">How to install</a>
+      </div>
+      <ul class="badges" aria-label="Platform">
+        <li>GTK4 · Libadwaita</li>
+        <li>Fedora 44 · GNOME 50</li>
+        <li>Flatpak &amp; RPM</li>
+        <li>GPL-3.0-or-later</li>
+      </ul>
     </div>
   </header>
 
   <section id="features">
     <div class="wrap">
-      <h2>One app for your cloud</h2>
-      <p class="lead">Cloudy orchestrates proven backends — rclone for file mounts, Microsoft&nbsp;Graph and Google&nbsp;REST for mail and calendar — behind one adaptive interface.</p>
+      <p class="eyebrow">What it does</p>
+      <h2>Everything your cloud account does, without leaving the desktop</h2>
+      <p class="lead">Cloudy orchestrates proven backends — <code>rclone</code> for drives, Microsoft&nbsp;Graph and Google APIs for everything else — behind one adaptive interface that works from phone width to a wide monitor.</p>
+
       <div class="features">
-        <div class="feature">
-          <h3>Live file mounts</h3>
-          <p>OneDrive, SharePoint and Teams libraries — and Google Drive, including Shared with me and Shared Drives — mount as two-way network drives in GNOME Files and an in-app browser, not synced copies.</p>
-        </div>
-        <div class="feature">
-          <h3>Unified mail</h3>
-          <p>Read, compose and reply across Microsoft and Google, with Me / Teams / Shared mailbox sources in one place.</p>
-        </div>
-        <div class="feature">
-          <h3>Calendar &amp; agenda</h3>
-          <p>A month grid and agenda spanning every account and all your calendars — primary, shared, holidays and more — with event create, edit, delete and RSVP.</p>
-        </div>
-        <div class="feature">
-          <h3>Chat</h3>
-          <p>A Teams-style messenger for Teams chats and Google Chat — 1:1, group and meeting threads with images, reactions, @mentions, edits, delivery status and live updates.</p>
-        </div>
-        <div class="feature">
-          <h3>Teams &amp; OneNote</h3>
-          <p>Browse your Teams and channels, read and reply to channel posts with threaded replies, and open a channel's OneNote notebook — read pages with inline images, or create and edit them.</p>
-        </div>
-        <div class="feature">
-          <h3>Dashboard</h3>
-          <p>Upcoming events, recent mail and file changes across every account — plus an Activity feed of recent chats and the latest posts in the channels you star.</p>
-        </div>
-        <div class="feature">
-          <h3>Desktop integration</h3>
-          <p>Acts as the system mail and calendar handler, raises new-mail notifications, and shows status in the file manager.</p>
-        </div>
-        <div class="feature">
+        <article class="feature">
+          <h3>Drives that stay mounted</h3>
+          <p>OneDrive, SharePoint and Teams libraries, plus Google Drive with Shared with me and Shared Drives, mount as live two-way network drives in your file manager. Mount once — they stay up until you unmount, even after Cloudy quits. Right-click any file for a share link.</p>
+        </article>
+        <article class="feature">
+          <h3>Mail, the way Outlook and Gmail do it</h3>
+          <p>Rich compose with attachments of any size, drafts that save themselves, reply and forward that keep your edits, archive and junk with Undo, folders, categories and labels, server-side search and filters, scheduled send, and remote images blocked until you allow them.</p>
+        </article>
+        <article class="feature">
+          <h3>A real calendar</h3>
+          <p>Day, work week, week and month views. Drag to reschedule, recurring events, reminders, free/busy for your colleagues, Teams meeting links, attachments, per-calendar colours and RSVP — with a message or a new time.</p>
+        </article>
+        <article class="feature">
+          <h3>Teams chat, natively</h3>
+          <p>1:1, group and meeting chats with files of any size, drag-and-drop, quoted replies, any-emoji reactions, pinned messages, GIFs, code snippets and @mentions. New messages arrive live and never yank you away from what you're reading.</p>
+        </article>
+        <article class="feature">
+          <h3>You're online when you are</h3>
+          <p>While Cloudy runs, colleagues see you as Available — Away after five idle minutes, just like Teams. Set Busy, Do not disturb, Be right back or Appear offline from the chat header.</p>
+        </article>
+        <article class="feature">
+          <h3>Board: channels and notebooks</h3>
+          <p>Browse your teams and their channels, read and post in threads, and open a team's OneNote notebook to read or edit pages.</p>
+        </article>
+        <article class="feature">
+          <h3>Contacts that follow you</h3>
+          <p>Your Outlook and Google contacts, groups and company directory in one place — and in every To field, suggested as you type.</p>
+        </article>
+        <article class="feature">
+          <h3>Your day at a glance</h3>
+          <p>An overview across every account: what's next, unread mail, file changes, pinned mailboxes and calendars, and the chats and channels you care about.</p>
+        </article>
+        <article class="feature">
           <h3>Notifications that respect focus</h3>
-          <p>Mail and event alerts that honour system Do&nbsp;Not&nbsp;Disturb and your own quiet hours, with a priority filter and per-chat mute so only what matters interrupts you — badges still update quietly.</p>
-        </div>
-        <div class="feature">
-          <h3>Keyboard-first</h3>
-          <p>A command palette (Ctrl+K) jumps to any account, mailbox, calendar or chat — and a persistent on-disk cache shows your last mail and agenda instantly, even offline.</p>
-        </div>
-        <div class="feature">
+          <p>New mail, invites, chat messages and reactions to your messages — honouring Do&nbsp;Not&nbsp;Disturb, your quiet hours and per-chat mute. Badges still update quietly.</p>
+        </article>
+        <article class="feature">
           <h3>Private by default</h3>
-          <p>OAuth tokens are stored in the system keyring — never in plain text. No third-party servers; the repo ships zero secrets.</p>
-        </div>
+          <p>Sign-in tokens live in the system keyring, never in plain text. No Cloudy servers, no telemetry — the app talks to Microsoft and Google directly.</p>
+        </article>
       </div>
     </div>
   </section>
 
-  <section id="screenshots">
+  <section id="screenshots" class="alt">
     <div class="wrap">
-      <h2>See it</h2>
-      <p class="lead">Microsoft&nbsp;365 and Google, side by side.</p>
+      <p class="eyebrow">Screenshots</p>
+      <h2>Feels like GNOME, because it is</h2>
+      <p class="lead">Built with GTK4 and Libadwaita, so it follows your light or dark style, your fonts and your accent.</p>
       <div class="shots">
         <figure class="shot">
-          <img src="assets/calendar.png" alt="Month calendar and agenda" loading="lazy" />
-          <figcaption>A month calendar and agenda across all your accounts.</figcaption>
+          <img src="assets/mail.png" alt="Mail: message list and reader" loading="lazy" />
+          <figcaption>Mail with Me, Teams and Shared mailboxes.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="assets/files-libraries.png" alt="OneDrive, SharePoint and Teams libraries" loading="lazy" />
-          <figcaption>OneDrive, SharePoint and Teams libraries mounted as live drives.</figcaption>
-        </figure>
-        <figure class="shot">
-          <img src="assets/mail.png" alt="Unified mail with Me, Teams and Shared sources" loading="lazy" />
-          <figcaption>Unified mail with Me, Teams and Shared sources.</figcaption>
+          <img src="assets/calendar.png" alt="Calendar with month grid and agenda" loading="lazy" />
+          <figcaption>Your calendars side by side, with an agenda.</figcaption>
         </figure>
         <figure class="shot">
           <img src="assets/files-browser.png" alt="In-app file browser" loading="lazy" />
-          <figcaption>Browse mounted libraries inside the app.</figcaption>
+          <figcaption>Browse mounted drives inside the app.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="assets/files-libraries.png" alt="OneDrive, SharePoint and Teams libraries" loading="lazy" />
+          <figcaption>Libraries mounted as live drives.</figcaption>
         </figure>
       </div>
     </div>
   </section>
 
-  <section id="install" class="install">
+  <section id="how">
     <div class="wrap">
-      <h2>Install</h2>
-      <p class="lead">Built and tested for Fedora&nbsp;44 (GNOME&nbsp;50).</p>
-      <p>Flatpak (single-file bundle from a <a href="https://github.com/sha5b/Cloudy/releases">release</a>):</p>
-      <pre>flatpak install --user ./io.github.sha5b.Cloudy.flatpak</pre>
-      <p>RPM:</p>
-      <pre>sudo dnf install ./cloudy-*.noarch.rpm</pre>
-      <p>From source:</p>
-      <pre>git clone https://github.com/sha5b/Cloudy.git
+      <p class="eyebrow">How it works</p>
+      <h2>No new sync engine — just the right tools, wired together</h2>
+      <ol class="steps">
+        <li><strong>Sign in once per account.</strong> Your browser opens Microsoft's or Google's own sign-in page; Cloudy never sees your password.</li>
+        <li><strong>Drives are <code>rclone</code> mounts.</strong> Each one runs on its own, so it survives Cloudy quitting and shows up in the file-manager sidebar.</li>
+        <li><strong>Everything else is the official APIs.</strong> Mail, calendar, contacts, chat and presence go straight to Microsoft&nbsp;Graph or Google — the same data the official apps use.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="install" class="alt">
+    <div class="wrap narrow">
+      <p class="eyebrow">Install</p>
+      <h2>Get Cloudy</h2>
+      <p class="lead">Built and tested on Fedora&nbsp;44 with GNOME&nbsp;50.</p>
+      <h3>Flatpak</h3>
+      <p>Download <code>io.github.sha5b.Cloudy.flatpak</code> from the <a href="https://github.com/sha5b/Cloudy/releases">latest release</a>, then:</p>
+      <pre><code>flatpak install --user ./io.github.sha5b.Cloudy.flatpak</code></pre>
+      <h3>RPM</h3>
+      <pre><code>sudo dnf install ./cloudy-*.noarch.rpm</code></pre>
+      <h3>From source</h3>
+      <pre><code>git clone https://github.com/sha5b/Cloudy.git
 cd Cloudy
-make run</pre>
-      <p class="note">Cloudy ships no OAuth credentials in source; see the repository's docs for setup.</p>
+make venv &amp;&amp; make run</code></pre>
+      <p class="note">The source ships no OAuth credentials; the repository's <a href="https://github.com/sha5b/Cloudy/blob/main/docs/AUTH.md">AUTH guide</a> explains the one-time setup.</p>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap narrow">
+      <p class="eyebrow">FAQ</p>
+      <h2>Questions</h2>
+      <details>
+        <summary>Do I still need the Teams app?</summary>
+        <p>No. Chats, channels, presence and meeting invites all live in Cloudy. Only joining a call opens the meeting link in your browser — Microsoft doesn't let other apps join calls.</p>
+      </details>
+      <details>
+        <summary>Will my colleagues see me as online?</summary>
+        <p>Yes. While Cloudy runs you show as Available, and as Away after five idle minutes. You can set Busy, Do not disturb and more from the chat header.</p>
+      </details>
+      <details>
+        <summary>Are my files copied to my computer?</summary>
+        <p>No. Drives are live network mounts: files download when you open them and are cached for quick re-opening. Optional offline sync keeps a full copy for accounts you choose.</p>
+      </details>
+      <details>
+        <summary>Why does Cloudy ask me to sign in again after an update?</summary>
+        <p>When a new feature needs a new permission (for example publishing your presence), Microsoft and Google require you to agree once. Cloudy shows a "Sign In Again" button where it's needed.</p>
+      </details>
+      <details>
+        <summary>Which accounts work?</summary>
+        <p>Microsoft 365 work and school accounts get everything. Personal Microsoft accounts get OneDrive, Outlook mail and calendar. Google accounts get Gmail, Calendar, Drive and contacts; Google Chat needs a Workspace account.</p>
+      </details>
+      <details>
+        <summary>Is it affiliated with Microsoft or Google?</summary>
+        <p>No. Cloudy is independent free software under the GNU GPL.</p>
+      </details>
     </div>
   </section>
 
   <footer>
-    <p>
-      <a href="privacy.html">Privacy Policy</a> ·
-      <a href="terms.html">Terms of Service</a> ·
-      <a href="https://github.com/sha5b/Cloudy/blob/main/COPYING">License (GPL-3.0)</a>
-    </p>
-    <p>Cloudy — free software under the GNU GPL v3.0 or later.
-      Made by <a href="https://github.com/sha5b">Shahab Nedaei</a>.
-      Logo by <a href="https://krumboeck.xyz/">Johannes Krumböck</a>.
-      Not affiliated with Microsoft or Google.</p>
+    <div class="wrap">
+      <p>
+        <a href="privacy.html">Privacy Policy</a> ·
+        <a href="terms.html">Terms of Service</a> ·
+        <a href="https://github.com/sha5b/Cloudy/blob/main/COPYING">License (GPL-3.0)</a> ·
+        <a href="https://github.com/sha5b/Cloudy/blob/main/CHANGELOG.md">Changelog</a>
+      </p>
+      <p>Cloudy — free software under the GNU GPL v3.0 or later.
+        Made by <a href="https://github.com/sha5b">Shahab Nedaei</a>.
+        Logo by <a href="https://krumboeck.xyz/">Johannes Krumböck</a>.
+        Not affiliated with Microsoft or Google.</p>
+    </div>
   </footer>
 
 </body>

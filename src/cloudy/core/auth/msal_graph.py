@@ -71,6 +71,32 @@ SCOPES_CHAT = ["Chat.ReadWrite"]
 # delegated option is the read-all scope (per-user read isn't offered). Adding
 # this forces existing accounts to Sign Out → Sign In once.
 SCOPES_PRESENCE = ["Presence.Read.All"]
+# Publish the signed-in user's OWN presence: the app's presence session
+# (setPresence/clearPresence, so colleagues see you Available/Away while only
+# Cloudy runs) and the manual status picker (setUserPreferredPresence). Kept
+# separate from SCOPES_PRESENCE so presence *reading* keeps working on tokens
+# that predate it; publishing just degrades to the "Re-sign in" hint until the
+# account signs in again. Delegated, work/school only, no admin consent by
+# default (a tenant may still require it via its consent policy).
+SCOPES_PRESENCE_WRITE = ["Presence.ReadWrite"]
+# Mailbox settings: automatic replies (out of office) via
+# /me/mailboxSettings and inbox rules (/me/mailFolders/inbox/messageRules —
+# including "Block sender"). Delegated and user-consentable by default; a
+# tenant whose consent policy restricts user consent needs an admin to approve
+# it. Bundled into the same re-consent as Presence.ReadWrite; accounts signed
+# in before it see an inline "Sign In Again" on the Automatic Replies / Rules
+# surfaces only — everything else keeps working.
+SCOPES_MAILBOX_SETTINGS = ["MailboxSettings.ReadWrite"]
+# Read the basic profile of every user in the organisation — the Contacts
+# window's **Directory** source (GET /users, $search) and directory photos
+# (/users/{id}/photo/$value). User-consentable by default (no admin consent).
+# The default property set (name, mail, UPN, job title, phones, office) is
+# covered; extended properties like ``department`` may need User.Read.All,
+# which Cloudy does NOT request — the client retries with the basic $select
+# when Graph refuses the extended one. Bundled into the same re-consent as
+# Presence.ReadWrite / MailboxSettings.ReadWrite; accounts signed in before it
+# see "Sign In Again" on the Directory source only.
+SCOPES_DIRECTORY = ["User.ReadBasic.All"]
 # List a Team's channels and read/post their messages (the Teams tab's
 # Conversation view). Channel reads require tenant-admin consent (like
 # Group.Read.All); unmetered for delegated access. Work/school accounts only.

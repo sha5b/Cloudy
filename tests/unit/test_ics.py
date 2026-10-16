@@ -63,6 +63,16 @@ class TestParseInvite(unittest.TestCase):
         self.assertEqual(ev["attendees"][0]["cn"], "Doe; John")
 
 
+    def test_quoted_param_with_colon(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:e-3\r\n"
+            "ORGANIZER;CN=\"Ops: Team\":mailto:ops@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        ev = parse_invite(text)
+        self.assertEqual(ev["organizer_email"], "ops@example.com")
+
+
 class TestTzidConversion(unittest.TestCase):
     """DTSTART/DTEND;TZID=… values are converted to the USER's local zone at
     parse time (downstream consumers treat naive values as local)."""
@@ -99,6 +109,14 @@ class TestTzidConversion(unittest.TestCase):
         ev = self._invite(":20260616T120000Z", ";TZID=Mars/Olympus:20260616T130000")
         self.assertEqual(ev["dtstart"], "20260616T120000Z")
         self.assertEqual(ev["dtend"], "20260616T130000")
+
+
+    def test_windows_tzid_converted(self):
+        # Outlook names zones by Windows id: 12:00 Eastern (EDT) = 18:00 Vienna.
+        ev = self._invite(";TZID=Eastern Standard Time:20260616T120000",
+                          ';TZID="Eastern Standard Time":20260616T130000')
+        self.assertEqual(ev["dtstart"], "20260616T180000")
+        self.assertEqual(ev["dtend"], "20260616T190000")
 
 
 class TestBuildReply(unittest.TestCase):

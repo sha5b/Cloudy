@@ -47,11 +47,25 @@ SCOPES_CALENDAR = [
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 ]
-# Read-only access to Google Contacts + auto-saved "other contacts" (people you
-# email but haven't saved) — for To: autocomplete.
+# Google Contacts read + WRITE (the Contacts tab creates/edits/deletes saved
+# contacts and contact groups) + auto-saved "other contacts" (people you email
+# but haven't saved) for To: autocomplete. ``contacts`` supersedes the old
+# ``contacts.readonly``; accounts consented before it keep reading (their
+# token still carries contacts.readonly) and get "Sign In Again" on a write.
 SCOPES_CONTACTS = [
-    "https://www.googleapis.com/auth/contacts.readonly",
+    "https://www.googleapis.com/auth/contacts",
     "https://www.googleapis.com/auth/contacts.other.readonly",
+]
+# Workspace directory (colleagues) for live recipient search as you type —
+# people:searchDirectoryPeople. Consumer Gmail has no directory: the call
+# fails and the composer silently falls back to saved contacts.
+SCOPES_DIRECTORY = [
+    "https://www.googleapis.com/auth/directory.readonly",
+]
+# Gmail settings: vacation responder (out of office) and filters (inbox rules
+# incl. "Block sender"). A RESTRICTED scope like gmail.modify.
+SCOPES_MAIL_SETTINGS = [
+    "https://www.googleapis.com/auth/gmail.settings.basic",
 ]
 # Google Chat (Workspace only — consumer Gmail has no Chat API). These are
 # RESTRICTED scopes: Google app verification is required before non-test users
@@ -171,7 +185,8 @@ class GoogleAuth:
     # -- interactive (system browser + loopback + PKCE) ------------------
     def sign_in_interactive(self, scopes: Sequence[str] = None, open_url=None) -> dict:
         scopes = list(scopes or (SCOPES_BASE + SCOPES_MAIL + SCOPES_CALENDAR
-                                  + SCOPES_CONTACTS + SCOPES_CHAT))
+                                  + SCOPES_CONTACTS + SCOPES_DIRECTORY
+                                  + SCOPES_MAIL_SETTINGS + SCOPES_CHAT))
         verifier = _b64url(_secrets.token_bytes(48))
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
         state = _b64url(_secrets.token_bytes(24))  # CSRF / auth-code-injection guard

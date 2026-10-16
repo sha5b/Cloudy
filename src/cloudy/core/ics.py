@@ -83,15 +83,17 @@ def _split_params(head: str) -> list[str]:
 def _split(line: str) -> tuple[str, dict, str]:
     """``NAME;P=v:value`` → (NAME upper, {param: value}, value).
 
-    Handles escaped colons and quoted parameters with embedded separators."""
-    # Split on the first *unescaped* colon.
-    idx = 0
-    while idx < len(line):
-        if line[idx] == ":" and (idx == 0 or line[idx - 1] != "\\"):
+    Quoted parameter values may contain ``:`` (``CN="Ops: Team"``,
+    ``TZID="(UTC+01:00) Amsterdam…"``), so the name/value separator is the
+    first colon OUTSIDE double quotes (the same toggle ``_split_params`` uses;
+    ``\\:`` is not an RFC 5545 escape)."""
+    idx, quoted = len(line), False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == ":" and not quoted:
+            idx = i
             break
-        idx += 1
-    else:
-        idx = len(line)
     head = line[:idx]
     value = line[idx + 1:]
 
@@ -134,6 +136,56 @@ def _local_zone() -> ZoneInfo | None:
     return None
 
 
+# Outlook/Exchange invites name zones by their WINDOWS id, which ZoneInfo
+# can't resolve — the time was then taken as local, off by the difference
+# between sender and recipient. The common ones (CLDR windowsZones "001").
+_WINDOWS_ZONES = {
+    "UTC": "UTC", "GMT Standard Time": "Europe/London",
+    "Greenwich Standard Time": "Atlantic/Reykjavik",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "Central European Standard Time": "Europe/Warsaw",
+    "Romance Standard Time": "Europe/Paris",
+    "E. Europe Standard Time": "Europe/Chisinau",
+    "FLE Standard Time": "Europe/Kiev", "GTB Standard Time": "Europe/Bucharest",
+    "Russian Standard Time": "Europe/Moscow", "Turkey Standard Time": "Europe/Istanbul",
+    "Israel Standard Time": "Asia/Jerusalem", "Arabian Standard Time": "Asia/Dubai",
+    "Iran Standard Time": "Asia/Tehran", "India Standard Time": "Asia/Calcutta",
+    "SE Asia Standard Time": "Asia/Bangkok", "China Standard Time": "Asia/Shanghai",
+    "Singapore Standard Time": "Asia/Singapore", "Tokyo Standard Time": "Asia/Tokyo",
+    "Korea Standard Time": "Asia/Seoul",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+    "E. Australia Standard Time": "Australia/Brisbane",
+    "W. Australia Standard Time": "Australia/Perth",
+    "New Zealand Standard Time": "Pacific/Auckland",
+    "Eastern Standard Time": "America/New_York",
+    "Central Standard Time": "America/Chicago",
+    "Mountain Standard Time": "America/Denver",
+    "US Mountain Standard Time": "America/Phoenix",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "Alaskan Standard Time": "America/Anchorage",
+    "Hawaiian Standard Time": "Pacific/Honolulu",
+    "Atlantic Standard Time": "America/Halifax",
+    "E. South America Standard Time": "America/Sao_Paulo",
+    "Argentina Standard Time": "America/Buenos_Aires",
+    "Central Standard Time (Mexico)": "America/Mexico_City",
+    "South Africa Standard Time": "Africa/Johannesburg",
+    "Egypt Standard Time": "Africa/Cairo",
+}
+
+
+def _zone_for_tzid(tzid: str) -> ZoneInfo:
+    """A ZoneInfo for an IANA or (common) Windows TZID; raises KeyError
+    (ZoneInfoNotFoundError) for anything unknown."""
+    try:
+        return ZoneInfo(tzid)
+    except (ValueError, KeyError):
+        mapped = _WINDOWS_ZONES.get(tzid.strip())
+        if mapped is None:
+            raise KeyError(tzid) from None
+        return ZoneInfo(mapped)
+
+
 def _to_local_basic(value: str, tzid: str | None) -> str:
     """A naive iCal date-time given in ``TZID`` → the same wall-clock in the
     USER's local zone, as the naive basic-format string the parser stores.
@@ -148,7 +200,8 @@ def _to_local_basic(value: str, tzid: str | None) -> str:
         local = _local_zone()
         if local is None:
             return value
-        dt = datetime.strptime(value, "%Y%m%dT%H%M%S").replace(tzinfo=ZoneInfo(tzid))
+        dt = datetime.strptime(value, "%Y%m%dT%H%M%S").replace(
+            tzinfo=_zone_for_tzid(tzid))
     except (ValueError, KeyError):  # malformed value / unknown zone key
         return value
     return dt.astimezone(local).replace(tzinfo=None).strftime("%Y%m%dT%H%M%S")

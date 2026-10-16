@@ -45,6 +45,57 @@
   padding: 0 4px;
   min-height: 18px;
 }
+/* All-day / multi-day chips read as filled bars (Outlook's all-day strip);
+ * per-calendar colours come from generated .cloudy-cal-<hex> classes
+ * (month_grid.color_class). "Free" events are outlined, not filled. */
+.cloudy-chip.allday {
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+.cloudy-chip.free {
+  border: 1px dashed alpha(currentColor, 0.35);
+}
+
+/* Calendar colour swatch (Calendars menu) and the agenda row's colour bar. */
+.cloudy-cal-dot {
+  border-radius: 999px;
+  background-color: @accent_bg_color;
+  min-width: 4px;
+  min-height: 4px;
+}
+.cloudy-cal-dot.bar {
+  border-radius: 2px;
+}
+
+/* Clickable day numbers / week-column headers and "+N more" in the grid. */
+.cloudy-daynum,
+.cloudy-more {
+  padding: 0 6px;
+  min-height: 0;
+}
+/* Time-grid day headers ("Mon" over "12"): tight padding so seven columns
+   fit a phone-width calendar pane. */
+.cloudy-daynum.cloudy-timehead {
+  padding: 2px 2px;
+}
+.cloudy-more {
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+
+/* Day/week time grid canvas (hour lines and blocks are cairo-drawn). */
+.cloudy-timegrid {
+  min-width: 120px;
+}
+
+/* HH:MM entries in the event editor. */
+.cloudy-time-entry {
+  min-width: 0;
+}
+
+/* Outlook category pill in the event detail. */
+.cloudy-category {
+  background-color: alpha(@accent_bg_color, 0.15);
+}
 
 /* Attendee pill — rounded, subtle fill. */
 .cloudy-pill {
@@ -82,21 +133,12 @@
   text-decoration: line-through;
 }
 
-/* Chat list avatar circle (initials or a meeting glyph). */
-.cloudy-avatar {
-  border-radius: 999px;
-  min-width: 34px;
-  min-height: 34px;
-  background-color: alpha(@accent_bg_color, 0.25);
-  color: @accent_fg_color;
-  font-weight: bold;
-}
-.cloudy-avatar.meeting {
-  background-color: alpha(@accent_bg_color, 0.55);
-}
-/* Unread dot overlaid on a chat avatar. */
+/* Unread dot overlaid on a chat avatar (top-right) — CSS-drawn like the
+   presence dot, so it never depends on an icon in the runtime theme. */
 .cloudy-unread-dot {
-  color: @error_color;
+  border-radius: 999px;
+  background-color: @error_color;
+  border: 2px solid @sidebar_bg_color;
 }
 
 /* Flat chat avatar: one solid accent fill for everyone, overriding Adw.Avatar's
@@ -143,6 +185,10 @@
 .cloudy-presence-dnd       { background-color: @error_color; }
 .cloudy-presence-away      { background-color: @warning_color; }
 .cloudy-presence-offline   { background-color: alpha(@window_fg_color, 0.45); }
+/* Own-status button in the Chat list header: thinner ring (small avatar),
+   tight padding so the avatar sits like a header icon. */
+.cloudy-me-presence .cloudy-presence { border-width: 1.5px; }
+.cloudy-me-presence > button { padding: 2px 6px; }
 
 /* Inline image in a chat bubble / channel post / OneNote page — rounded
    corners so it reads as a contained thumbnail, not a raw raster. */
@@ -164,6 +210,41 @@
 .cloudy-reactions,
 .cloudy-replies {
   margin-top: 2px;
+}
+/* A chat reaction that includes mine is outlined (Teams); the pill is a
+   flat button so clicking it toggles my reaction. */
+.cloudy-reaction.mine {
+  background-color: alpha(@accent_bg_color, 0.22);
+  box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.7);
+}
+.cloudy-reaction-btn {
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  border-radius: 999px;
+}
+
+/* Received file in a chat bubble: icon + name + "type · size" card. */
+.cloudy-file-chip {
+  border-radius: 8px;
+  padding: 2px 4px;
+  margin-top: 2px;
+  background-color: alpha(currentColor, 0.06);
+}
+/* Teams code snippet and the readable fallback of an Adaptive/hero card. */
+.cloudy-code-block,
+.cloudy-chat-card {
+  border-radius: 8px;
+  padding: 6px 8px;
+  margin-top: 2px;
+  background-color: alpha(currentColor, 0.07);
+}
+.cloudy-code-block .monospace {
+  font-size: 0.9em;
+}
+/* Pinned-message bar under the conversation header. */
+.cloudy-pin-bar {
+  border-bottom: 1px solid alpha(currentColor, 0.12);
 }
 
 /* Chat message bubble — received (subtle fill) vs. mine (accent, right). */
@@ -216,4 +297,55 @@
 }
 .cloudy-bubble-flash {
   animation: cloudy-bubble-flash 1300ms ease-out;
+}
+/* My own bubbles rest on the accent fill — fade back to THAT, not to the
+   received-bubble tint (which snapped the colour at the end of the flash). */
+@keyframes cloudy-bubble-flash-mine {
+  0%   { background-color: alpha(@accent_bg_color, 0.45); }
+  100% { background-color: alpha(@accent_bg_color, 0.85); }
+}
+.cloudy-bubble.mine.cloudy-bubble-flash {
+  animation-name: cloudy-bubble-flash-mine;
+}
+
+/* -- Mail reader: importance / flag / category pills, attachment chips,
+   conversation strip, list category dots ---------------------------------- */
+.cloudy-mail-pill {
+  font-size: 0.85em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.08);
+}
+.cloudy-mail-pill-important { color: @error_color; background-color: alpha(@error_color, 0.12); }
+.cloudy-mail-pill-flag { color: @warning_color; background-color: alpha(@warning_color, 0.14); }
+.cloudy-mail-category { color: @accent_color; background-color: alpha(@accent_bg_color, 0.14); }
+.cloudy-mail-category-dot { color: @accent_color; font-size: 0.7em; }
+.cloudy-mail-attachment > button { padding: 4px 8px; }
+.cloudy-mail-thread row { min-height: 0; }
+
+/* Threaded mail list: message count on a conversation head (neutral, not the
+   accent "unread" badge) and indented, slightly dimmer child rows. */
+.cloudy-badge.cloudy-thread-count {
+  background-color: alpha(currentColor, 0.12);
+  color: inherit;
+  font-weight: normal;
+}
+
+.cloudy-thread-child {
+  opacity: 0.9;
+}
+
+/* Recipient suggestions under a To/Cc/Bcc field. */
+.cloudy-recipient-popover > contents {
+  padding: 4px;
+}
+
+/* The account header's Activity bell: a small count over the icon's
+   top-right corner (hidden at 0). */
+.cloudy-bell-badge {
+  font-size: 0.7em;
+  padding: 0 4px;
+  min-height: 14px;
+  min-width: 6px;
+  margin: 3px 1px 0 0;
 }

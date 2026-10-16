@@ -12,6 +12,7 @@ from gettext import gettext as _
 from gi.repository import Adw, Gtk
 
 from .core.account_registry import Account
+from .widgets.format import esc
 
 
 class AddAccountDialog(Adw.Dialog):
@@ -25,13 +26,14 @@ class AddAccountDialog(Adw.Dialog):
 
         page = Adw.PreferencesPage()
         group = Adw.PreferencesGroup(
-            title=_("Choose a provider"),
-            description=_("You will sign in once; the account provides all its services."),
+            title=_("Choose a Provider"),
+            description=_("You sign in once; that covers all of the account’s services."),
         )
         page.add(group)
 
         for module in self._engine.modules():
-            row = Adw.ActionRow(title=module.name, subtitle=self._provider_subtitle(module))
+            row = Adw.ActionRow(title=esc(module.name),
+                                subtitle=esc(self._provider_subtitle(module)))
             row.add_prefix(Gtk.Image.new_from_icon_name(module.icon_name))
             row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
             row.set_activatable(True)
@@ -47,7 +49,8 @@ class AddAccountDialog(Adw.Dialog):
         from .core.interfaces import capabilities_of
 
         caps = capabilities_of(module)
-        labels = {"files": _("Files"), "mail": _("Mail"), "calendar": _("Calendar")}
+        labels = {"files": _("Files"), "mail": _("Mail"), "calendar": _("Calendar"),
+                  "chat": _("Chat"), "teams": _("Board")}
         return " · ".join(labels.get(c, c) for c in caps)
 
     def _on_provider_chosen(self, _row, module) -> None:

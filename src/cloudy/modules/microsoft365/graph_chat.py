@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import contextlib
 import html
 import json
+import mimetypes
 import os
 import re
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .graph_http import _REACTIONS, BASE_URL, GraphError
 
@@ -27,7 +29,41 @@ from ...core.auth.msal_graph import (
     SCOPES_CHAT,
     SCOPES_FILES,
     SCOPES_PRESENCE,
+    SCOPES_PRESENCE_WRITE,
 )
+
+
+def graph_utc(stamp: str) -> str:
+    """Normalize an ISO stamp to the unquoted UTC form Graph's ``$filter``
+    takes on DateTimeOffset (``2026-10-16T09:30:00.123Z``). An offset like
+    ``+02:00`` would put a raw ``+`` (= space) in the query, so convert.
+    Returns "" for an unparsable stamp."""
+    raw = (stamp or "").strip()
+    if not raw:
+        return ""
+    try:
+        txt = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        # Graph sends 7 fractional digits; fromisoformat takes at most 6.
+        txt = re.sub(r"(\.\d{6})\d+", r"\1", txt)
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def modified_since_url(chat_id: str, since: str, limit: int = 50) -> str:
+    """``GET /chats/{id}/messages`` ordered by ``lastModifiedDateTime desc``
+    and filtered ``lastModifiedDateTime gt {since}`` — the combination Graph
+    documents for chat messages (the filter is only accepted together with
+    that orderby). Spaces are %20-encoded (urllib rejects raw spaces); the
+    datetime stays unquoted ISO-Z."""
+    stamp = graph_utc(since)
+    return (f"/chats/{chat_id}/messages?$top={int(limit)}"
+            "&$orderby=lastModifiedDateTime%20desc"
+            f"&$filter=lastModifiedDateTime%20gt%20{stamp}")
 
 
 def _user_bind(user: str) -> str:
@@ -55,6 +91,173 @@ def _shared_history_suffix(visible_from: str, created: str) -> str:
     if days <= 0:
         return ""
     return f" and shared chat history from the past {days} days"
+
+
+def _share_id(url: str) -> str:
+    """Graph ``/shares/{id}`` key for a SharePoint/OneDrive URL: ``u!`` +
+    unpadded base64url of the URL. Lets a reference attachment (a link into
+    someone's OneDrive) be downloaded/inspected with the Graph token — a plain
+    GET of the SharePoint URL needs a SharePoint cookie/token we don't hold."""
+    enc = base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii")
+    return "u!" + enc.rstrip("=")
+
+
+def _json_obj(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# Characters OneDrive refuses in a file name (Teams swaps them the same way).
+_BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|#%]')
+
+# Teams emoji arrive as <img itemtype=".../Emoji" alt="😄"> (older) or
+# <emoji alt="😄"> (newer); both must collapse to the character, or the emoji
+# vanishes from the text and renders as a stray thumbnail instead.
+_EMOJI_IMG = re.compile(
+    r"""(?is)<img\b(?=[^>]*itemtype=["'][^"']*/Emoji["'])[^>]*?\balt=["']([^"']*)["'][^>]*>""")
+_EMOJI_TAG = re.compile(
+    r"""(?is)<emoji\b[^>]*?\balt=["']([^"']*)["'][^>]*>(?:\s*</emoji>)?""")
+
+
+def _inline_emoji(content: str) -> str:
+    content = _EMOJI_IMG.sub(lambda m: html.escape(html.unescape(m.group(1))), content)
+    return _EMOJI_TAG.sub(lambda m: html.escape(html.unescape(m.group(1))), content)
+
+
+def _card_text(value) -> str:
+    """Plain text from a card string (Adaptive Cards allow light markdown)."""
+    text = strip_html(str(value or ""))
+    return re.sub(r"(\*\*|__)(.+?)\1", r"\2", text).strip()
+
+
+def _adaptive_walk(node, texts: list, facts: list, buttons: list) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _adaptive_walk(item, texts, facts, buttons)
+        return
+    if not isinstance(node, dict):
+        return
+    ntype = node.get("type", "")
+    if ntype in ("TextBlock", "RichTextBlock"):
+        if ntype == "TextBlock":
+            t = _card_text(node.get("text"))
+        else:
+            t = "".join(_card_text(i.get("text")) if isinstance(i, dict) else str(i)
+                        for i in node.get("inlines") or [])
+        if t:
+            texts.append(t)
+    elif ntype == "FactSet":
+        for f in node.get("facts") or []:
+            if isinstance(f, dict):
+                facts.append((_card_text(f.get("title")), _card_text(f.get("value"))))
+    elif ntype == "Action.OpenUrl" and node.get("url"):
+        buttons.append({"title": _card_text(node.get("title")) or node["url"],
+                        "url": node["url"]})
+    # Containers (Container/ColumnSet/Column/ActionSet/ShowCard) nest more
+    # elements under these keys.
+    for key in ("body", "items", "columns", "actions", "card"):
+        if key in node:
+            _adaptive_walk(node[key], texts, facts, buttons)
+
+
+def card_summary(content_type: str, content) -> dict | None:
+    """A readable fallback for a Teams card attachment (Adaptive, hero,
+    thumbnail, O365 connector…): ``{title, text, facts, buttons}``. Cards are
+    interactive in Teams; a delegated client can't post their actions back
+    (those go to the bot), so we render their text and open-URL buttons."""
+    data = _json_obj(content)
+    if not data:
+        return None
+    texts: list = []
+    facts: list = []
+    buttons: list = []
+    title = ""
+    if content_type.endswith("card.adaptive"):
+        _adaptive_walk(data.get("body") or [], texts, facts, buttons)
+        _adaptive_walk(data.get("actions") or [], texts, facts, buttons)
+        if texts:
+            title, texts = texts[0], texts[1:]
+    elif content_type.endswith("o365connector"):
+        title = _card_text(data.get("title") or data.get("summary"))
+        if data.get("text"):
+            texts.append(_card_text(data["text"]))
+        for sec in data.get("sections") or []:
+            for key in ("activityTitle", "activitySubtitle", "activityText", "text"):
+                if sec.get(key):
+                    texts.append(_card_text(sec[key]))
+            for f in sec.get("facts") or []:
+                facts.append((_card_text(f.get("name")), _card_text(f.get("value"))))
+        for act in data.get("potentialAction") or []:
+            for tgt in act.get("targets") or []:
+                if tgt.get("uri"):
+                    buttons.append({"title": _card_text(act.get("name")) or tgt["uri"],
+                                    "url": tgt["uri"]})
+    else:  # hero / thumbnail / signin / receipt / media cards
+        title = _card_text(data.get("title"))
+        for key in ("subtitle", "text"):
+            if data.get(key):
+                texts.append(_card_text(data[key]))
+        for b in data.get("buttons") or []:
+            val = b.get("value")
+            if isinstance(val, str) and val.startswith("http"):
+                buttons.append({"title": _card_text(b.get("title")) or val, "url": val})
+    texts = [t for t in texts if t]
+    if not (title or texts or facts or buttons):
+        return None
+    return {"title": title, "text": "\n".join(texts), "facts": facts,
+            "buttons": buttons[:6]}
+
+
+_CARD_TYPES = ("application/vnd.microsoft.card.",
+               "application/vnd.microsoft.teams.card.")
+
+
+def chat_attachment_rows(m: dict) -> list[dict]:
+    """A message's file-ish attachments as view rows (reply/forward
+    references are handled separately by ``split_attachments``).
+
+    ``kind`` is one of ``file`` (a OneDrive/SharePoint ``reference`` — opened in
+    the browser, downloaded via ``/shares``), ``image``, ``code`` (a Teams code
+    snippet, fetched from its hosted content) or ``card`` (readable fallback of
+    an Adaptive/hero/connector card). Unknown attachments with neither a name
+    nor a URL are dropped instead of rendering as an empty "attachment" chip."""
+    out: list[dict] = []
+    for a in m.get("attachments") or []:
+        ctype = a.get("contentType") or ""
+        if ctype in ("messageReference", "forwardedMessageReference"):
+            continue
+        name = html.unescape(a.get("name") or "")
+        url = a.get("contentUrl") or ""
+        if ctype == "reference":
+            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            out.append({"kind": "file", "name": name or "file", "url": url,
+                        "open_url": url, "content_type": mime, "ref": True})
+        elif ctype.endswith("card.codesnippet"):
+            data = _json_obj(a.get("content"))
+            out.append({"kind": "code", "name": name or "Code snippet",
+                        "url": data.get("codeSnippetUrl", "") or "",
+                        "language": data.get("language", "") or "",
+                        "content_type": ctype})
+        elif ctype.startswith(_CARD_TYPES):
+            card = card_summary(ctype, a.get("content"))
+            if card is not None:
+                out.append({"kind": "card", "name": card["title"] or name,
+                            "url": "", "content_type": ctype, "card": card})
+        elif ctype.startswith("image/") and url:
+            out.append({"kind": "image", "name": name or "Image", "url": url,
+                        "content_type": ctype})
+        elif url or name:
+            mime = ctype if "/" in ctype else (
+                mimetypes.guess_type(name)[0] or "application/octet-stream")
+            out.append({"kind": "file", "name": name or "attachment", "url": url,
+                        "open_url": url if url.startswith("http") else "",
+                        "content_type": mime})
+    return out
 
 
 class GraphChatMixin:
@@ -146,6 +349,9 @@ class GraphChatMixin:
             "from_me": from_me,
             "member_ids": other_ids,
             "member_count": len([m for m in members if m.get("userId")]),
+            # a meeting chat's "Join" button (web_url is kept for deep links).
+            "web_url": c.get("webUrl", "") or "",
+            "join_url": (c.get("onlineMeetingInfo") or {}).get("joinWebUrl", "") or "",
         }
 
     def list_chat_messages(self, chat_id: str, *, limit: int = 30) -> list[dict]:
@@ -156,12 +362,29 @@ class GraphChatMixin:
         """A page of a chat's messages, oldest-first within the page.
 
         Returns ``(messages, next_token)``; ``next_token`` (the Graph
-        ``@odata.nextLink``) fetches the *older* page above the current one."""
-        url = page_token or f"/me/chats/{chat_id}/messages?$top={limit}"
+        ``@odata.nextLink``) fetches the *older* page above the current one.
+
+        Ordered by ``createdDateTime``: Graph's default for this listing is
+        ``lastModifiedDateTime desc``, under which a reaction or edit on an old
+        message pulled it into the newest page and the thread rendered it at
+        the bottom, out of order (and paging skipped/duplicated around it)."""
+        url = page_token or (f"/me/chats/{chat_id}/messages?$top={limit}"
+                             "&$orderby=createdDateTime%20desc")
         data = self._get(url, SCOPES_CHAT)
-        me = self._me_id()
+        out = self._chat_rows(data.get("value", []), self._me_id(), chat_id)
+        out.reverse()
+        # Belt and braces: the view treats page[0] as the window start, so
+        # guarantee chronological order (stable — same-second ties keep the
+        # server's order).
+        out.sort(key=lambda r: r.get("sent", "") or "")
+        return out, data.get("@odata.nextLink")
+
+    def _chat_rows(self, values, me: str, chat_id: str) -> list[dict]:
+        """Graph chatMessage dicts -> view rows (server order kept). Each row
+        also carries ``modified`` (lastModifiedDateTime), the watermark the
+        modified-since poll advances on."""
         out = []
-        for m in data.get("value", []):
+        for m in values:
             mtype = m.get("messageType")
             if mtype == "systemEventMessage":
                 # Membership changes, renames, calls — Teams shows these as
@@ -184,9 +407,9 @@ class GraphChatMixin:
             else:
                 row = self._chat_message_row(m, me, chat_id)
             if row is not None:
+                row["modified"] = m.get("lastModifiedDateTime", "") or ""
                 out.append(row)
-        out.reverse()
-        return out, data.get("@odata.nextLink")
+        return out
 
     @staticmethod
     def _system_event_row(m: dict) -> dict | None:
@@ -301,7 +524,10 @@ class GraphChatMixin:
         body = m.get("body") or {}
         content = body.get("content", "")
         is_html = body.get("contentType") == "html"
-        reply_to, forward, attachments = split_attachments(m)
+        reply_to, forward, _legacy = split_attachments(m)
+        # Richer per-kind rows (file references, code snippets, cards) than
+        # split_attachments' generic {name, url, content_type}.
+        attachments = chat_attachment_rows(m)
         # Diagnostic: when a forwarded/embedded message isn't recognized it
         # collapses to a bare "attachment" chip. Set CLOUDY_DEBUG_CHAT=1 to dump
         # the raw attachment shapes so the parser can be taught the exact schema.
@@ -316,41 +542,66 @@ class GraphChatMixin:
         # (we render the quote separately from ``reply_to``).
         if is_html:
             content = strip_reply_placeholder(content)
+            content = _inline_emoji(content)
         text = strip_html(content) if is_html else content
         # Inline images (pasted screenshots, GIFs) live as <img> in the HTML body
         # via hosted contents. Resolve relative src= to the absolute, auth-gated
         # hosted-content URL so we can fetch + thumbnail them.
         if is_html and "<img" in content.lower():
             cid = m.get("chatId") or chat_id
-            for src in re.findall(r"""<img[^>]+src=["']([^"']+)["']""",
-                                  content, re.IGNORECASE):
-                url = html.unescape(src)
+            for tag in re.findall(r"(?is)<img\b[^>]*>", content):
+                src = re.search(r"""src=["']([^"']+)["']""", tag, re.IGNORECASE)
+                if not src:
+                    continue
+                url = html.unescape(src.group(1))
                 if not url.lower().startswith("http"):
                     hc = re.search(r"hostedContents/([^/\"']+)", url)
                     if hc and cid and m.get("id"):
                         url = (f"{BASE_URL}/chats/{cid}/messages/{m['id']}"
                                f"/hostedContents/{hc.group(1)}/$value")
-                attachments.append(
-                    {"name": "Image", "url": url, "content_type": "image"})
-        # Reactions, collapsed to {emoji: count}.
+                gif = ("giphy" in tag.lower()
+                       or urllib.parse.urlsplit(url).path.lower().endswith(".gif"))
+                attachments.append({
+                    "kind": "image", "name": "GIF" if gif else "Image", "url": url,
+                    "content_type": "image/gif" if gif else "image"})
+        # Reactions, collapsed to {emoji, count, mine, users}: ``mine`` drives
+        # the toggle (click again = unsetReaction) and ``users`` the tooltip.
         reactions: dict = {}
         for r in m.get("reactions") or []:
             rt = r.get("reactionType", "") or ""
             emoji = _REACTIONS.get(rt, rt)
-            if emoji:
-                reactions[emoji] = reactions.get(emoji, 0) + 1
+            if not emoji:
+                continue
+            ru = (r.get("user") or {}).get("user") or {}
+            entry = reactions.setdefault(
+                emoji, {"emoji": emoji, "count": 0, "mine": False, "users": [],
+                        "reactors": []})
+            entry["count"] += 1
+            if ru.get("id") and ru.get("id") == me_id:
+                entry["mine"] = True  # "You" — kept out of ``users``
+                continue
+            who = html.unescape(r.get("displayName") or ru.get("displayName") or "")
+            entry["users"].append(who or ru.get("id", ""))
+            # Per-person identity + time, for "X reacted to your message"
+            # notifications (dedupe key = message/emoji/user; only reactions
+            # created after the poll watermark notify).
+            entry["reactors"].append({"id": ru.get("id", "") or "", "name": who,
+                                      "at": r.get("createdDateTime", "") or ""})
         return {
             "id": m.get("id", ""),
             "text": text,
             "markup": html_to_pango(content) if is_html else "",
             "from": html.unescape(user.get("displayName", "") or ""),
+            # Sender id: a quoted reply's messageReference names its author.
+            "from_id": user.get("id", "") or "",
             "sent": m.get("createdDateTime", ""),
             # lastEditedDateTime is set when the sender edited the message —
             # the view renders a dim "(edited)" marker next to the timestamp.
             "edited": bool(m.get("lastEditedDateTime")),
             "is_mine": bool(user.get("id")) and user.get("id") == me_id,
+            "importance": m.get("importance", "") or "normal",
             "attachments": attachments,
-            "reactions": [{"emoji": e, "count": c} for e, c in reactions.items()],
+            "reactions": list(reactions.values()),
             "web_url": m.get("webUrl", "") or "",
             "reply_to": reply_to,
             "forward": forward,
@@ -363,37 +614,24 @@ class GraphChatMixin:
             SCOPES_CHAT,
         )
 
-    def send_chat_images(self, chat_id: str, images, text: str = "") -> dict:
-        """Send one message with ``text`` plus inline image hosted contents (the
-        same shape Teams uses), so it renders inline for everyone.
-
-        ``images`` is a list of ``(bytes, content_type)``."""
-        hosted, tags = [], []
-        for i, (data, ctype) in enumerate(images, start=1):
-            hosted.append({
-                "@microsoft.graph.temporaryId": str(i),
-                "contentBytes": base64.b64encode(data).decode(),
-                "contentType": ctype or "image/png",
-            })
-            tags.append(
-                f'<img src="../hostedContents/{i}/$value" style="max-width:400px">')
-        body_html = (f"<div>{html.escape(text)}</div>" if text else "") + "".join(tags)
-        body = {
-            "body": {"contentType": "html", "content": body_html},
-            "hostedContents": hosted,
-        }
-        return self._post(f"/me/chats/{chat_id}/messages", body, SCOPES_CHAT)
-
     def delete_chat_message(self, chat_id: str, message_id: str) -> None:
         """Soft-delete one of your own chat messages (Teams' delete)."""
         self._post(
             f"/me/chats/{chat_id}/messages/{message_id}/softDelete", None, SCOPES_CHAT)
 
-    def edit_chat_message(self, chat_id: str, message_id: str, text: str) -> None:
-        """Edit one of your own chat messages (PATCH, delegated)."""
-        self._patch(
-            f"/me/chats/{chat_id}/messages/{message_id}",
-            {"body": {"contentType": "text", "content": text}}, SCOPES_CHAT)
+    def edit_chat_message(self, chat_id: str, message_id: str, text: str,
+                          content_html: str | None = None,
+                          mentions=None) -> None:
+        """Edit one of your own chat messages (PATCH, delegated). Pass
+        ``content_html`` (+ ``mentions``) to keep formatting/@mentions — a
+        plain-text PATCH flattens a formatted message."""
+        if content_html is not None:
+            body = {"body": {"contentType": "html", "content": content_html}}
+            if mentions:
+                body["mentions"] = mentions
+        else:
+            body = {"body": {"contentType": "text", "content": text}}
+        self._patch(f"/me/chats/{chat_id}/messages/{message_id}", body, SCOPES_CHAT)
 
     def set_reaction(self, chat_id: str, message_id: str, emoji: str) -> None:
         """Add a Unicode emoji reaction to a chat message."""
@@ -446,6 +684,74 @@ class GraphChatMixin:
                     "activity": p.get("activity", "") or "",
                 }
         return out
+
+    # -- own presence (publish) ----------------------------------------
+    # Two independent Graph layers, aggregated server-side by Teams:
+    # * the app's *presence session* (setPresence/clearPresence, keyed by
+    #   sessionId = our Azure client id) — what makes a Cloudy-only user show
+    #   Available/Away instead of decaying to Offline;
+    # * the user's *preferred presence* (setUserPreferredPresence) — the manual
+    #   status picker; it overrides every session until it expires or is reset.
+    def get_my_presence(self) -> dict:
+        """The signed-in user's aggregated presence ``{availability,
+        activity}`` (``Presence.Read`` — covered by Presence.Read.All)."""
+        data = self._get("/me/presence", SCOPES_PRESENCE)
+        return {"availability": data.get("availability", "") or "",
+                "activity": data.get("activity", "") or ""}
+
+    def set_session_presence(self, session_id: str, availability: str,
+                             activity: str, expiration: str = "PT10M") -> None:
+        """Publish this app's presence session. Valid pairs for setPresence:
+        Available/Available, Away/Away, Busy/InACall, Busy/InAConferenceCall,
+        DoNotDisturb/Presenting. ``expiration`` is an ISO-8601 duration
+        (Graph allows 5–240 min); the caller refreshes before it lapses."""
+        self._post("/me/presence/setPresence", {
+            "sessionId": session_id, "availability": availability,
+            "activity": activity, "expirationDuration": expiration,
+        }, SCOPES_PRESENCE_WRITE)
+
+    def clear_session_presence(self, session_id: str) -> None:
+        """End this app's presence session (on quit)."""
+        self._post("/me/presence/clearPresence", {"sessionId": session_id},
+                   SCOPES_PRESENCE_WRITE)
+
+    # availability -> the activity Graph requires with it.
+    PREFERRED_ACTIVITY = {
+        "Available": "Available", "Busy": "Busy",
+        "DoNotDisturb": "DoNotDisturb", "BeRightBack": "BeRightBack",
+        "Away": "Away", "Offline": "OffWork",
+    }
+
+    def set_preferred_presence(self, availability: str,
+                               expiration: str | None = None) -> None:
+        """Manual status ("Appear offline" = Offline/OffWork). ``expiration``
+        is an ISO-8601 duration; ``None`` leaves Graph's own default (1 day
+        for Busy/DoNotDisturb, 7 days for the rest)."""
+        body = {"availability": availability,
+                "activity": self.PREFERRED_ACTIVITY.get(availability, availability)}
+        if expiration:
+            body["expirationDuration"] = expiration
+        self._post("/me/presence/setUserPreferredPresence", body,
+                   SCOPES_PRESENCE_WRITE)
+
+    def clear_preferred_presence(self) -> None:
+        """Drop the manual status (back to the automatic, session-driven one)."""
+        self._post("/me/presence/clearUserPreferredPresence", None,
+                   SCOPES_PRESENCE_WRITE)
+
+    # -- modified-since (live reactions / edits / deletes) ---------------
+    def chat_messages_modified_since(self, chat_id: str, since: str, *,
+                                     limit: int = 50):
+        """Messages of ``chat_id`` modified after ``since`` (reactions, edits,
+        soft-deletes and new posts all bump lastModifiedDateTime), newest
+        change first. Returns ``(rows, newest_modified)``; ``newest_modified``
+        is the next watermark ("" when nothing changed). Rows use the same
+        shape as :meth:`list_chat_messages_page`. A 400 means the tenant/API
+        rejected the filter — callers fall back to page-only polling."""
+        data = self._get(modified_since_url(chat_id, since, limit), SCOPES_CHAT)
+        rows = self._chat_rows(data.get("value", []), self._me_id(), chat_id)
+        newest = max((r.get("modified", "") or "" for r in rows), default="")
+        return rows, newest
 
     # -- read state -------------------------------------------------------
     def _tenant_id(self) -> str:
@@ -523,15 +829,36 @@ class GraphChatMixin:
         self._patch(f"/chats/{chat_id}", {"topic": topic}, SCOPES_CHAT)
 
     def send_chat_html(self, chat_id: str, content_html: str,
-                      mentions=None, images=None, file_attachments=None) -> dict:
-        """Send an HTML message (carries @mentions, inline images and/or file
-        attachments).
+                      mentions=None, images=None, file_attachments=None,
+                      reply_to=None) -> dict:
+        """Send an HTML message (carries @mentions, inline images, file
+        attachments and/or a quoted reply).
 
         ``content_html`` already contains the escaped text + any ``<at>`` tags;
         ``mentions`` is the Graph mentions array; ``images`` is ``[(bytes, ctype)]``
         (rendered inline as hosted contents); ``file_attachments`` is a list of
         ``{id, name, contentUrl}`` reference attachments (already uploaded to the
-        user's OneDrive via :meth:`upload_chat_file`)."""
+        user's OneDrive via :meth:`upload_chat_file`). ``reply_to`` is the
+        message being answered (``{id, text, from, from_id}``) — sent as a
+        Teams ``messageReference`` so it renders as a real reply quote."""
+        attachments = []
+        if reply_to and reply_to.get("id"):
+            rid = str(reply_to["id"])
+            sender = {"userIdentityType": "aadUser",
+                      "displayName": reply_to.get("from") or ""}
+            if reply_to.get("from_id"):
+                sender["id"] = reply_to["from_id"]
+            attachments.append({
+                "id": rid, "contentType": "messageReference",
+                "contentUrl": None, "name": None, "thumbnailUrl": None,
+                "content": json.dumps({
+                    "messageId": rid,
+                    "messagePreview": (reply_to.get("text") or "")[:200],
+                    "messageSender": {"user": sender},
+                }),
+            })
+            # The quote placeholder leads the body, like Teams' own replies.
+            content_html = f'<attachment id="{rid}"></attachment>' + content_html
         for i, (data, ctype) in enumerate(images or [], start=1):
             content_html += (
                 f'<img src="../hostedContents/{i}/$value" style="max-width:400px">')
@@ -548,19 +875,31 @@ class GraphChatMixin:
                 "contentBytes": base64.b64encode(data).decode(),
                 "contentType": ctype or "image/png",
             } for i, (data, ctype) in enumerate(images, start=1)]
-        if file_attachments:
-            body["attachments"] = [{
-                "id": att["id"], "contentType": "reference",
-                "contentUrl": att["contentUrl"], "name": att["name"],
-            } for att in file_attachments]
+        attachments += [{
+            "id": att["id"], "contentType": "reference",
+            "contentUrl": att["contentUrl"], "name": att["name"],
+        } for att in file_attachments or []]
+        if attachments:
+            body["attachments"] = attachments
         return self._post(f"/me/chats/{chat_id}/messages", body, SCOPES_CHAT)
 
     # Teams stores chat attachments in this OneDrive folder; we do the same so the
     # files show up alongside the ones Teams itself uploads.
     _CHAT_FILES_FOLDER = "Microsoft Teams Chat Files"
+    # Up to this size a file goes up in one PUT; bigger files use an upload
+    # session (chunked, resumable per chunk, progress-reporting). Graph's
+    # simple upload is documented for small files, so stay conservative.
+    _SIMPLE_UPLOAD_MAX = 4 * 1024 * 1024
+    _CHAT_UPLOAD_CHUNK = 10 * 327_680  # session chunks must be 320 KiB multiples
 
-    def upload_chat_file(self, filename: str, data: bytes,
-                         content_type: str = "", chat_id: str = "") -> dict:
+    @staticmethod
+    def _safe_upload_name(filename: str) -> str:
+        name = os.path.basename(filename or "") or "file"
+        name = _BAD_NAME_CHARS.sub("_", name).strip(" .") or "file"
+        return name
+
+    def upload_chat_file(self, filename: str, data, content_type: str = "",
+                         chat_id: str = "", progress=None) -> dict:
         """Upload a file to the user's OneDrive 'Microsoft Teams Chat Files'
         folder and return a reference-attachment dict ``{id, name, contentUrl}``
         for :meth:`send_chat_html`. This is how non-image files are sent to a
@@ -568,14 +907,40 @@ class GraphChatMixin:
         so the chat's members are granted access to the file — a reference
         attachment is just a link into *your* OneDrive, and without an explicit
         permission grant every recipient gets a 403 when opening it (Teams
-        itself does this grant when you attach a file)."""
-        name = filename or "file"
+        itself does this grant when you attach a file).
+
+        ``data`` is the file's bytes OR a local path (streamed in chunks, so a
+        multi-GB file never sits in memory). ``progress(sent, total)`` is
+        called from this (worker) thread after each chunk."""
+        name = self._safe_upload_name(filename)
         safe = urllib.parse.quote(name)
         folder = urllib.parse.quote(self._CHAT_FILES_FOLDER)
-        path = (f"/me/drive/root:/{folder}/{safe}:/content"
-                "?@microsoft.graph.conflictBehavior=rename")
-        item = self._put_bytes(path, data, content_type or "application/octet-stream",
-                               SCOPES_FILES)
+        with contextlib.ExitStack() as stack:
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                blob = bytes(data)
+                size = len(blob)
+
+                def read(off, n):
+                    return blob[off:off + n]
+            else:
+                path = os.fspath(data)
+                size = os.path.getsize(path)
+                fh = stack.enter_context(open(path, "rb"))
+
+                def read(off, n):
+                    fh.seek(off)
+                    return fh.read(n)
+            if size <= self._SIMPLE_UPLOAD_MAX:
+                item = self._put_bytes(
+                    f"/me/drive/root:/{folder}/{safe}:/content"
+                    "?@microsoft.graph.conflictBehavior=rename",
+                    read(0, size), content_type or "application/octet-stream",
+                    SCOPES_FILES)
+                if progress is not None:
+                    progress(size, size)
+            else:
+                item = self._upload_session(folder, safe, name, size, read,
+                                            progress)
         if chat_id and item.get("id"):
             self._grant_chat_file_access(item["id"], chat_id)
         # Teams keys the <attachment> placeholder on the driveItem eTag's GUID;
@@ -589,6 +954,31 @@ class GraphChatMixin:
             "contentUrl": item.get("webUrl", ""),
         }
 
+    def _upload_session(self, folder: str, safe: str, name: str, size: int,
+                        read, progress) -> dict:
+        """Chunked OneDrive upload (createUploadSession + Content-Range PUTs).
+        The last chunk's response is the created driveItem."""
+        sess = self._post(
+            f"/me/drive/root:/{folder}/{safe}:/createUploadSession",
+            {"item": {"@microsoft.graph.conflictBehavior": "rename",
+                      "name": name}}, SCOPES_FILES)
+        url = sess.get("uploadUrl")
+        if not url:
+            raise GraphError("upload session came back without an uploadUrl")
+        item: dict = {}
+        off = 0
+        while off < size:
+            part = read(off, self._CHAT_UPLOAD_CHUNK)
+            if not part:
+                raise GraphError("file shrank while uploading")
+            item = self._put_chunk(url, part, off, size)
+            off += len(part)
+            if progress is not None:
+                progress(off, size)
+        if not item.get("id"):
+            raise GraphError("upload finished without a file item")
+        return item
+
     def _grant_chat_file_access(self, item_id: str, chat_id: str) -> None:
         """Give a chat's members permission on a just-uploaded file. Prefer a
         per-member invite (mirrors what Teams grants); fall back to an
@@ -601,21 +991,98 @@ class GraphChatMixin:
                 for m in self.list_chat_members(chat_id)
                 if m.get("email") and m.get("id") != me
             ]
-            if recipients:
-                self._post(f"/me/drive/items/{item_id}/invite", {
-                    "recipients": recipients,
-                    "requireSignIn": True,
-                    "sendInvitation": False,
-                    "roles": ["write"],
-                }, SCOPES_FILES)
-                return
         except GraphError:
-            pass
+            recipients = []
+        invite = {"requireSignIn": True, "sendInvitation": False,
+                  "roles": ["write"]}
+        if recipients:
+            try:
+                self._post(f"/me/drive/items/{item_id}/invite",
+                           {**invite, "recipients": recipients}, SCOPES_FILES)
+                return
+            except GraphError:
+                pass
+            # One unshareable member (an external guest, a blocked domain)
+            # fails the whole batch — grant the others one by one.
+            granted = 0
+            for r in recipients:
+                try:
+                    self._post(f"/me/drive/items/{item_id}/invite",
+                               {**invite, "recipients": [r]}, SCOPES_FILES)
+                    granted += 1
+                except GraphError:
+                    pass
+            if granted == len(recipients):
+                return
         try:
             self._post(f"/me/drive/items/{item_id}/createLink",
                        {"type": "view", "scope": "organization"}, SCOPES_FILES)
         except GraphError:
             pass
+
+    # -- received file attachments (reference links) ----------------------
+    def download_chat_file(self, url: str) -> bytes:
+        """Download a reference attachment (a SharePoint/OneDrive link) through
+        Graph's ``/shares`` API — the URL itself needs a SharePoint session."""
+        return self.fetch_bytes(
+            f"{BASE_URL}/shares/{_share_id(url)}/driveItem/content", SCOPES_FILES)
+
+    def chat_file_thumbnail(self, url: str) -> bytes:
+        """A large preview thumbnail of a reference attachment (images, PDFs,
+        Office docs) — far cheaper than downloading a full-size photo."""
+        return self.fetch_bytes(
+            f"{BASE_URL}/shares/{_share_id(url)}/driveItem/thumbnails/0/large/content",
+            SCOPES_FILES)
+
+    def chat_file_info(self, url: str) -> dict:
+        """``{name, size, web_url}`` of a reference attachment."""
+        data = self._get(f"/shares/{_share_id(url)}/driveItem"
+                         "?$select=name,size,webUrl", SCOPES_FILES)
+        return {"name": data.get("name", "") or "",
+                "size": int(data.get("size") or 0),
+                "web_url": data.get("webUrl", "") or ""}
+
+    # -- pinned messages ---------------------------------------------------
+    def list_pinned_messages(self, chat_id: str) -> list[dict]:
+        """The chat's pinned messages as ``[{pin_id, message}]`` (message =
+        the same row shape as the thread), newest pin first."""
+        data = self._get(f"/chats/{chat_id}/pinnedMessages?$expand=message",
+                         SCOPES_CHAT)
+        me = self._me_id()
+        out = []
+        for p in data.get("value", []):
+            msg = p.get("message") or {}
+            if not msg or msg.get("deletedDateTime"):
+                continue
+            out.append({"pin_id": p.get("id", ""),
+                        "message": self._chat_message_row(msg, me, chat_id)})
+        return out
+
+    def pin_chat_message(self, chat_id: str, message_id: str) -> dict:
+        return self._post(f"/chats/{chat_id}/pinnedMessages", {
+            "message@odata.bind":
+                f"{BASE_URL}/chats/{chat_id}/messages/{message_id}"}, SCOPES_CHAT)
+
+    def unpin_chat_message(self, chat_id: str, pin_id: str) -> None:
+        self._delete(f"/chats/{chat_id}/pinnedMessages/{pin_id}", SCOPES_CHAT)
+
+    # -- leave / hide ------------------------------------------------------
+    def leave_chat(self, chat_id: str) -> None:
+        """Leave a group chat (delete your own conversationMember)."""
+        me = self._me_id()
+        mid = next((m.get("membership_id") for m in self.list_chat_members(chat_id)
+                    if m.get("id") == me), None)
+        if not mid:
+            raise GraphError("You're not a member of this chat.")
+        self.remove_chat_member(chat_id, mid)
+
+    def hide_chat(self, chat_id: str) -> None:
+        """Hide a chat from your list (Teams' "Hide"; a new message unhides)."""
+        user = {"id": self._me_id()}
+        tid = self._tenant_id()
+        if tid:
+            user["tenantId"] = tid
+        self._post(f"/chats/{chat_id}/hideForUser", {"user": user}, SCOPES_CHAT)
 
     def search_messages(self, query: str, *, limit: int = 25) -> list[dict]:
         """Server-side search across the user's chat messages (Microsoft Search).
