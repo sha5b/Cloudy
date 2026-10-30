@@ -28,6 +28,22 @@ make clean
 - **New GSettings keys require `make build`** (recompiles + reinstalls the schema). `Gio.Settings.new()` *aborts the process* if the schema isn't installed.
 - App icons: **never hand-edit the generated icons.** Edit `data/icons/logo-source.svg` (or the tone/colour constants in `scripts/make-icons.py`) and run `python3 scripts/make-icons.py` — it regenerates the installed app icon (light-cloud variant) + PNG sizes 16–512, the light-scheme variant in `data/icons/on-light/` (bundled as resources), and the website logo/favicons. `core/theme_icon.py` keeps a per-user copy of the app icon on the variant matching the colour scheme (non-Flatpak). The symbolic icon is separate and hand-maintained.
 
+## Project roles
+The global skills look up their commands here. A `none` row uses the skill's fallback.
+
+| Role | This project |
+|---|---|
+| changed-only | none |
+| fast gate | `make test-unit` (headless unittest, no build) |
+| domain loop | none |
+| renders | none (GUI cannot be driven from an agent shell) |
+| wide run | `make test` (meson: 4 validators + unit), `make ruff`, `make lint`, `make release` |
+| result cache | none |
+| worker cap | none |
+| outputs | `release/`, `_build/`, `_install/` |
+| references index | none (docs/RESEARCH.md only) |
+| decision record | memory decisions-log.md (AGENTS.md:142: CHANGELOG.md for recent decisions) |
+
 ## Credentials
 
 Real OAuth IDs/secrets live **outside git** in `.env` (repo root, gitignored) or `~/.config/cloudy/secrets.env`, loaded into `CLOUDY_*` env on startup by `core/credentials.py`. The committed repo has zero real secrets. Env vars (`CLOUDY_MS_CLIENT_ID`, `CLOUDY_GOOGLE_CLIENT_ID`, `CLOUDY_GOOGLE_CLIENT_SECRET`) override the matching GSettings keys.
