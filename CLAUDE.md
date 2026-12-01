@@ -42,7 +42,7 @@ The global skills look up their commands here. A `none` row uses the skill's fal
 | worker cap | none |
 | outputs | `release/`, `_build/`, `_install/` |
 | references index | none (docs/RESEARCH.md only) |
-| decision record | memory decisions-log.md (AGENTS.md:142: CHANGELOG.md for recent decisions) |
+| decision record | `docs/decisions/` (`CHANGELOG.md` has the earlier decisions) |
 
 ## Credentials
 
